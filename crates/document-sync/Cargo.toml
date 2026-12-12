@@ -1,0 +1,11 @@
+[package]
+name = "document-sync"
+version = "0.3.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+document-store = { path = "../document-store" }
+
+[dev-dependencies]
+document-store = { path = "../document-store", features = ["std"] }

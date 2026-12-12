@@ -1,0 +1,15 @@
+[package]
+name = "document-store"
+version = "0.3.0"
+edition = "2024"
+publish = false
+
+[features]
+std = []
+
+[dependencies]
+reader-text = { path = "../reader-text" }
+sha2 = { version = "0.10.9", default-features = false }
+
+[target.'cfg(target_os = "none")'.dependencies]
+cmf-wp2-app = { git = "https://github.com/fmctools/cmf-watch-sdk", rev = "4452f41902dcd4a39e8cd918e5d1d190f6e9ff2b" }

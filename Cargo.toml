@@ -1,0 +1,37 @@
+[package]
+name = "fmc-reader"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.4.5"
+
+[features]
+default = ["missing-glyph-box"]
+diagnostics = []
+locale-ru = []
+missing-glyph-box = ["reader-text/missing-glyph-box"]
+
+[dependencies]
+reader-text = { path = "crates/reader-text" }
+reader-layout = { path = "crates/reader-layout" }
+reader-core = { path = "crates/reader-core" }
+document-store = { path = "crates/document-store" }
+document-sync = { path = "crates/document-sync" }
+
+[dev-dependencies]
+document-store = { path = "crates/document-store", features = ["std"] }
+
+[target.'cfg(target_os = "none")'.dependencies]
+cmf-wp2-app = { git = "https://github.com/fmctools/cmf-watch-sdk", rev = "4452f41902dcd4a39e8cd918e5d1d190f6e9ff2b" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
