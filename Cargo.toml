@@ -9,7 +9,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.5.3"
+version = "1.0.0"
 
 [features]
 default = ["missing-glyph-box"]

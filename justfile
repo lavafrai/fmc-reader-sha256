@@ -145,7 +145,7 @@ _app $action $language $haptic:
         image.write_bytes(raw)
         command(
             *wp2, "pack", image,
-            "--elf", elf, "--name", "Reader", "--version", "503", "--output", package,
+            "--elf", elf, "--name", "Reader", "--version", "10000", "--output", package,
         )
         info = json.loads(command(*wp2, "info", package, capture=True))
         if info["image_size"] > 128 * 1024:
