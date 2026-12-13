@@ -7,7 +7,7 @@ const fn text(en: &'static str, ru: &'static str) -> &'static str {
 // Library and reading
 pub const NO_DOCUMENTS: &str = text("No documents", "Нет документов");
 pub const DOCUMENTS: &str = text("Documents · ", "Документы · ");
-pub const APP_TITLE: &str = "FMC Reader";
+pub const APP_TITLE: &str = "fmc-reader";
 pub const CREDIT_WITH: &str = "With";
 pub const CREDIT_BY: &str = "by. @lava_frai";
 pub const EMPTY: &str = text("Empty", "Пусто");
