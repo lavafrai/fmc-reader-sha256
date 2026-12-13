@@ -116,6 +116,7 @@ pub fn back(s: &mut Surface) {
 #[derive(Clone, Copy)]
 pub enum Icon {
     Document,
+    Heart,
     Bluetooth,
     Back,
     Layers,
@@ -134,6 +135,19 @@ pub enum Icon {
 // Coordinates around the glyph centre. Horizontal/vertical strokes are single fills.
 pub fn icon(s: &mut Surface, icon: Icon, x: i32, y: i32, color: u16) {
     let segments: &[(i8, i8, i8, i8)] = match icon {
+        // The system font has no heart. Use the same strokes as the other icons.
+        Icon::Heart => &[
+            (-5, -5, -3, -5),
+            (3, -5, 5, -5),
+            (-6, -4, -2, -4),
+            (2, -4, 6, -4),
+            (-7, -3, 7, -3),
+            (-7, -2, 7, -2),
+            (-6, -1, 0, 5),
+            (0, 5, 6, -1),
+            (-4, 0, 4, 0),
+            (-2, 2, 2, 2),
+        ],
         Icon::Document => &[
             (-14, -19, 4, -19),
             (4, -19, 14, -9),

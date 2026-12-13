@@ -390,6 +390,40 @@ fn tall_title_fits_the_delete_confirmation() {
 
 #[test]
 #[ignore = "requires SANS32_FONT"]
+fn library_credits_follow_the_last_document_without_becoming_a_button() {
+    run_reader(|engine, mut reader, mut server| {
+        let mut data = [0; 10240];
+        let mut store = Store::open(Ram::default(), &mut data).unwrap();
+        let mut now = 0;
+        for (i, title) in ["", "Война и мир", "Список покупок", "План поездки"]
+            .into_iter()
+            .enumerate()
+        {
+            if i > 0 {
+                put(&mut store, title, title);
+                reader.library_changed(store.len());
+            }
+            reader
+                .input(Input::Turn(1), now, &mut store, &mut server)
+                .unwrap();
+            assert_eq!(reader.moving(), i == 3);
+            settle(&mut reader, &mut store, &mut now);
+
+            let shot = frame(&mut reader, &mut store, &server, engine, &format!("credits-{i}"));
+            for center in [350, 380] {
+                let band = &shot[(center - 10) * 466..(center + 10) * 466];
+                assert!(band.iter().any(|&pixel| pixel != 0));
+                reader
+                    .input(Input::Tap(233, center as i16), now, &mut store, &mut server)
+                    .unwrap();
+                assert_eq!(reader.screen(), Screen::Library);
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires SANS32_FONT"]
 fn library_scroll_ignores_accidental_taps_and_short_documents_finish_at_byte_zero() {
     run_reader(|engine, mut reader, mut server| {
         let mut data = [0; 10240];
@@ -406,7 +440,7 @@ fn library_scroll_ignores_accidental_taps_and_short_documents_finish_at_byte_zer
             .unwrap();
         assert!(!reader.moving());
         reader
-            .input(Input::Turn(2), 0, &mut store, &mut server)
+            .input(Input::Turn(3), 0, &mut store, &mut server)
             .unwrap();
         reader.turn_time(&mut store, 16, 16).unwrap();
         assert!(reader.moving());
@@ -422,7 +456,7 @@ fn library_scroll_ignores_accidental_taps_and_short_documents_finish_at_byte_zer
         assert!(!reader.moving());
         let before = frame(&mut reader, &mut store, &server, engine, "library-scrolled");
         reader
-            .input(Input::Tap(233, 365), now, &mut store, &mut server)
+            .input(Input::Tap(233, 249), now, &mut store, &mut server)
             .unwrap();
         assert_eq!(reader.screen(), Screen::Reading);
         prepare(&mut reader, &mut store, engine);
@@ -439,8 +473,9 @@ fn library_scroll_ignores_accidental_taps_and_short_documents_finish_at_byte_zer
         assert_eq!(store.reading_state(id), Ok(ReadingState::Finished));
         let after = frame(&mut reader, &mut store, &server, engine, "finished");
         // Returning from the last document must not reset the library scroll.
-        assert!(before[..305 * 466] == after[..305 * 466]);
-        assert!(before[305 * 466..] != after[305 * 466..]);
+        assert!(before[..196 * 466] == after[..196 * 466]);
+        assert!(before[196 * 466..302 * 466] != after[196 * 466..302 * 466]);
+        assert!(before[302 * 466..] == after[302 * 466..]);
     });
 }
 

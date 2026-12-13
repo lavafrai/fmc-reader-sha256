@@ -270,7 +270,7 @@ impl<'a> Reader<'a> {
     pub fn library_changed(&mut self, count: usize) {
         self.panel.forget_titles();
         if self.screen == Screen::Library {
-            self.list.reset(self.list.target().min(list_max(count)));
+            self.list.reset(self.list.target().min(library_max(count)));
         }
         self.invalidate();
     }
@@ -288,7 +288,7 @@ impl<'a> Reader<'a> {
         self.prefetch = false;
         self.book = Meta::default();
         self.panel.forget_titles();
-        self.show(Screen::Library, self.library_y.min(list_max(count)));
+        self.show(Screen::Library, self.library_y.min(library_max(count)));
     }
 
     fn menu(&mut self) {
@@ -481,7 +481,7 @@ impl<'a> Reader<'a> {
                 }
                 return;
             }
-            Screen::Library => list_max(count),
+            Screen::Library => library_max(count),
             Screen::Menu => list_max(MENU_ITEMS.len()),
             Screen::ChooseTarget => list_max(self.nav.candidates().len()),
             Screen::Marks => list_max(self.progress.count as usize),

@@ -120,7 +120,9 @@ impl Rect {
 }
 
 pub fn row(library: bool, count: usize, i: usize, offset: i32) -> Rect {
-    let origin = 80 + (3 - count as i32).max(0) * PITCH / 2;
+    // Two documents and the credits fill the same three rows as a full page.
+    let rows = if library && count == 2 { 3 } else { count };
+    let origin = 80 + (3 - rows as i32).max(0) * PITCH / 2;
     Rect::new(
         65,
         origin + i as i32 * PITCH - offset,
@@ -132,6 +134,11 @@ pub fn row(library: bool, count: usize, i: usize, offset: i32) -> Rect {
 
 pub fn list_max(count: usize) -> i32 {
     count.saturating_sub(3) as i32 * PITCH
+}
+
+// One extra detent reveals the credits without adding a tappable document.
+pub fn library_max(count: usize) -> i32 {
+    count.saturating_sub(2) as i32 * PITCH
 }
 
 // Each crown detent changes the destination, including when several arrive

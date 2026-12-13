@@ -460,6 +460,33 @@ impl<R: ReadAt> Canvas<'_, '_, '_, '_, R> {
         Ok(())
     }
 
+    fn credits(&mut self, count: usize, scroll: i32) -> Result<()> {
+        let y = 350 + library_max(count) - scroll;
+        if y >= 450 {
+            return Ok(());
+        }
+
+        // The row after the last visible title can lend all three line buffers.
+        let slot = &mut self.panel.rows[count % SLOTS];
+        slot.retained = None;
+        slot.main.prepare(self.engine, locale::APP_TITLE, 24)?;
+        slot.sub.prepare(self.engine, locale::CREDIT_WITH, 20)?;
+        slot.code.prepare(self.engine, locale::CREDIT_BY, 20)?;
+        let light = (450 - y) * 4;
+        draw(self.surface, &slot.main, CENTER, y, faded(LIME, light), 0);
+
+        // Centre both text runs with space for the heart between them.
+        let left = i32::from(slot.sub.ink().width);
+        let right = i32::from(slot.code.ink().width);
+        let x = CENTER + (left - right) / 2;
+        let light = (416 - y) * 4;
+        let color = faded(SUB, light);
+        draw(self.surface, &slot.sub, x - 14 - left / 2, y + 30, color, 0);
+        icon(self.surface, Icon::Heart, x, y + 30, faded(CORAL, light));
+        draw(self.surface, &slot.code, x + 14 + right / 2, y + 32, color, 0);
+        Ok(())
+    }
+
     fn documents(
         &mut self,
         store: &mut Store<impl Backend>,
@@ -478,7 +505,8 @@ impl<R: ReadAt> Canvas<'_, '_, '_, '_, R> {
         if count == 0 {
             if library {
                 icon(self.surface, Icon::Document, 233, 206, LIME);
-                return self.center(locale::NO_DOCUMENTS, 266, 32, PAPER);
+                self.center(locale::NO_DOCUMENTS, 266, 32, PAPER)?;
+                return self.credits(count, scroll);
             }
             self.center(locale::NO_BOOKMARKS, 173, 30, PAPER)?;
             self.center(locale::IN_DOCUMENT, 220, 22, SUB)?;
@@ -554,10 +582,13 @@ impl<R: ReadAt> Canvas<'_, '_, '_, '_, R> {
                 draw(self.surface, &slot.sub, area.cx(), area.y + 72, faded(SUB, light), bg);
             }
         }
-        if !library {
+        if library {
+            self.credits(count, scroll)?;
+            meter(self.surface, scroll, library_max(count));
+        } else {
             back(self.surface);
+            meter(self.surface, scroll, list_max(count));
         }
-        meter(self.surface, scroll, list_max(count));
         if saved {
             pill(self.surface, Rect::new(141, 35, 184, 39, 14), 0);
             self.center(locale::SAVED, 54, 24, LIME)?;
