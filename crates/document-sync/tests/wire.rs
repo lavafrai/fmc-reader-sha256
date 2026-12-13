@@ -10,12 +10,13 @@ fn hex(text: &str) -> Vec<u8> {
 #[test]
 fn published_upload_transcript_runs_against_server() {
     use document_store::{Ram, STORE_BYTES, Store};
-    use document_sync::{Server, WORK_BYTES};
+    use document_sync::{HISTORY, Server, WORK_BYTES};
 
     let mut arena = [0; STORE_BYTES];
     let mut work = [0; WORK_BYTES];
     let mut store = Store::open(Ram::default(), &mut arena).unwrap();
     let mut server = Server::new(&mut work).unwrap();
+    let mut history = [0; HISTORY];
     let vectors = include_str!("fixtures/sync-vectors.txt");
     for line in vectors.lines() {
         let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
@@ -23,7 +24,11 @@ fn published_upload_transcript_runs_against_server() {
         if fields[0] == "APPROVE" {
             server.approve(true);
         }
-        server.receive(&mut store, &hex(fields[1]), 123);
+        server.receive_with_history(&mut store, &hex(fields[1]), 123, &mut history);
+        if fields[2] == "-" {
+            assert!(server.outgoing().is_none());
+            continue;
+        }
         assert_eq!(server.outgoing().unwrap(), hex(fields[2]), "{}", fields[0]);
         server.sent();
     }
@@ -36,28 +41,31 @@ fn vectors_for_other_clients() {
     let hello = Header::request(op::HELLO, 0x0102_0304, 0);
     assert_eq!(
         hello.packet(&[], 0, &mut buffer).unwrap(),
-        hex("5203010004030201000000000001")
+        hex("5204010004030201000000000001")
     );
     assert_eq!(
         hello
             .reply(status::PENDING)
             .packet(&[], 0, &mut buffer)
             .unwrap(),
-        hex("5203810104030201000000000001")
+        hex("5204810104030201000000000001")
     );
     let rename = Header::request(op::RENAME, hello.session, 7);
-    let mut title = vec![2, 0, 0, 0, 3, 0, 0, 0];
+    let mut title = 2u32.to_le_bytes().to_vec();
+    title.extend(document_store::digest(b"Book"));
     title.extend_from_slice("Книга".as_bytes());
     assert_eq!(
         rename.packet(&title, 0, &mut buffer).unwrap(),
-        hex("52030c00040302010700000000010200000003000000d09ad0bdd0b8d0b3d0b0")
+        hex(
+            "52040c000403020107000000000102000000909cb81127c5e1944b16dc5944ade59facb822c7a3f250d1f0256293bfd3c055d09ad0bdd0b8d0b3d0b0"
+        )
     );
     assert_eq!(
         rename
             .reply(status::CONFLICT)
             .packet(&[], 0, &mut buffer)
             .unwrap(),
-        hex("52038c0a04030201070000000001")
+        hex("52048c0a04030201070000000001")
     );
 }
 

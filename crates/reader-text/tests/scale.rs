@@ -33,18 +33,18 @@ fn single_rounding_and_partial_edges() {
 }
 
 #[test]
-fn every_reduction_matches_counting_unit_squares() {
+fn every_supported_scale_matches_counting_unit_squares() {
     let src = [1, 1, 0, 2, 3, 1, 3, 2, 0, 1, 2, 2, 1, 1, 3];
-    let mut dst = [0; 4];
+    let mut dst = [0; 7];
 
     for native in [7u16, 32] {
-        for px in 1..=native {
+        for px in 1..=native * 5 / 4 {
             scale(&src, 5, 3, px, native, &mut dst).unwrap();
             let output_width = (5 * px).div_ceil(native);
             let output_height = (3 * px).div_ceil(native);
             assert_eq!(dimension(5, px, native), output_width);
             assert_eq!(dimension(3, px, native), output_height);
-            let mut sums = [0u32; 15];
+            let mut sums = [0u32; 28];
 
             for y in 0..3 * px {
                 for x in 0..5 * px {
@@ -70,6 +70,8 @@ fn large_scale_factors_do_not_overflow() {
     scale(&[3], 1, 1, 65_534, 65_535, &mut dst).unwrap();
     assert_eq!(get(&dst, 0), 3);
     assert_eq!(dimension(65_535, 65_534, 65_535), 65_534);
+    assert_eq!(dimension(65_535, 40, 32), 0);
+    assert_eq!(scale(&[], 65_535, 0, 40, 32, &mut []), Err(Error::Bounds));
 }
 
 #[test]
@@ -80,7 +82,7 @@ fn empty_glyphs_and_invalid_input() {
     assert_eq!(scale(&[0], 1, 1, 16, 32, &mut []), Err(Error::NoSpace));
     assert_eq!(scale(&[4], 1, 1, 16, 32, &mut [0]), Err(Error::InvalidFont));
 
-    for (px, native) in [(0, 32), (33, 32), (1, 0)] {
+    for (px, native) in [(0, 32), (41, 32), (1, 0)] {
         assert_eq!(scale(&[], 0, 0, px, native, &mut []), Err(Error::InvalidSize));
     }
 }

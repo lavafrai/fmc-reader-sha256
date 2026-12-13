@@ -3,6 +3,7 @@
 
 mod controls;
 mod labels;
+mod navigation;
 mod pages;
 mod paint;
 mod transfer;
@@ -16,6 +17,7 @@ use reader_text::{Engine, Error as TextError, Q16, ReadAt, Surface};
 
 use crate::{DIAMETER, locale};
 use controls::*;
+use navigation::Navigation;
 use pages::Pages;
 use transfer::TransferMeter;
 use ui::Panel;
@@ -24,12 +26,14 @@ use ui::Panel;
 // and enough space in each row for 32 px.
 pub const LINE_SLOTS: usize = 20;
 const ROW_BYTES: usize = LineWindow::slot_bytes(32).expect("unsupported reader size");
-pub const WORK_BYTES: usize = Pages::BYTES + Panel::BYTES + LINE_SLOTS * ROW_BYTES;
+const QUERY_BYTES: usize = 64;
+pub const WORK_BYTES: usize = Pages::BYTES + Panel::BYTES + QUERY_BYTES + LINE_SLOTS * ROW_BYTES;
 pub const COLUMN: i16 = 360;
 const GAP: i16 = 3;
 const DEBOUNCE_MS: u32 = 1200;
 
-static READING: reader_text::TextPalette = reader_text::TextPalette::new(0, paint::PAPER);
+static READING: reader_text::TextPalette = reader_text::TextPalette::new(0, paint::PAPER)
+    .with_accents(paint::RAISED, paint::MOSS, paint::LILAC);
 
 /// Round RGB565 display shared by the reader and startup notices.
 pub fn surface(pixels: &mut [u16]) -> core::result::Result<Surface<'_>, TextError> {
@@ -40,6 +44,18 @@ pub fn surface(pixels: &mut [u16]) -> core::result::Result<Surface<'_>, TextErro
 pub enum Screen {
     Library,
     Reading,
+    Link(u16),
+    Keyboard,
+    Resolving,
+    ChooseTarget,
+    Searching,
+    Paused,
+    Results,
+    Missing,
+    SearchError,
+    TaskError { offset: u32, value: u8, full: bool },
+    PendingUpdate,
+    DamagedEdits,
     Menu,
     Marks,
     Mark,
@@ -102,6 +118,7 @@ pub struct Reader<'a> {
     window: LineWindow<'a>,
     pages: Pages<'a>,
     panel: Panel<'a>,
+    nav: Navigation<'a>,
     transfer: TransferMeter,
     screen: Screen,
     book: Meta,
@@ -133,7 +150,8 @@ impl<'a> Reader<'a> {
             return Err(TextError::NoSpace.into());
         }
         let (cache, remaining) = memory.split_at_mut(Pages::BYTES);
-        let (panel, masks) = remaining.split_at_mut(Panel::BYTES);
+        let (panel, rest) = remaining.split_at_mut(Panel::BYTES);
+        let (query, masks) = rest.split_at_mut(QUERY_BYTES);
         let window = LineWindow::new(
             slots,
             masks,
@@ -146,6 +164,7 @@ impl<'a> Reader<'a> {
             window,
             pages: Pages::new(cache),
             panel: Panel::new(panel),
+            nav: Navigation::new(query),
             transfer: TransferMeter::default(),
             screen: Screen::Library,
             book: Meta::default(),
@@ -192,10 +211,29 @@ impl<'a> Reader<'a> {
         self.motion.moving() || self.list.moving()
     }
     pub fn pending(&self) -> bool {
-        self.prefetch && !self.paused && !matches!(self.screen, Screen::Library | Screen::Error(_))
+        !self.paused
+            && match self.screen {
+                Screen::Resolving | Screen::Searching => true,
+                Screen::Paused
+                | Screen::Missing
+                | Screen::SearchError
+                | Screen::TaskError { .. }
+                | Screen::PendingUpdate
+                | Screen::DamagedEdits
+                | Screen::Library
+                | Screen::Error(_) => false,
+                _ => self.prefetch,
+            }
     }
+
+    // Keep unsaved progress queued until the user resolves the current error.
+    // A timer or a system pause must never replace a checkbox retry.
+    fn waiting_for_retry(&self) -> bool {
+        matches!(self.screen, Screen::Error(_) | Screen::TaskError { .. })
+    }
+
     pub fn saving(&self) -> bool {
-        self.dirty_since.is_some() && !matches!(self.screen, Screen::Error(_))
+        self.dirty_since.is_some() && !self.waiting_for_retry()
     }
     pub fn showing_receipt(&self) -> bool {
         self.transfer.saved_at.is_some()
@@ -211,6 +249,11 @@ impl<'a> Reader<'a> {
     }
     pub fn page_reads(&self) -> u32 {
         self.pages.reads
+    }
+
+    /// Lend the idle document pages to the sync decoder while in the library.
+    pub fn history(&mut self) -> &mut [u8] {
+        self.pages.history()
     }
     pub fn line_bytes(&self) -> usize {
         self.window.bytes_used()
@@ -252,6 +295,36 @@ impl<'a> Reader<'a> {
         self.show(Screen::Menu, self.menu_y);
     }
 
+    fn text_option(&mut self, i: usize, now: u32, store: &mut Store<impl Backend>) -> Result<()> {
+        let px = SIZES.get(i).copied().unwrap_or(self.progress.px);
+        let current = store.markdown(self.book.id)?;
+        let markdown = if i < SIZES.len() {
+            current
+        } else {
+            i == SIZES.len() + 1
+        };
+        if px == self.progress.px && markdown == current {
+            return Ok(());
+        }
+
+        if markdown != current {
+            self.save(store)?;
+            store.set_markdown(self.book.id, markdown)?;
+            self.panel.forget_titles();
+            self.window.set_markdown(markdown);
+        }
+        self.progress.px = px;
+        // A final Markdown link may expand into several screens of plain text.
+        // Keep the end in view even when the last line changes completely.
+        if self.state == ReadingState::Finished {
+            self.progress.byte_offset = self.book.len;
+        }
+        self.progress.offset_y = 0;
+        self.progress.restart = 0;
+        self.dirty_since = Some(now);
+        self.reflow()
+    }
+
     fn reflow(&mut self) -> Result<()> {
         self.window
             .reset(layout(self.progress.px), self.book.len, ScrollPosition::default())?;
@@ -264,20 +337,30 @@ impl<'a> Reader<'a> {
     }
 
     pub fn open(&mut self, store: &Store<impl Backend>, index: usize) -> Result<()> {
-        let book = store.at(index)?;
-        let progress = store.progress(book.id)?;
-        self.state = store.reading_state(book.id)?;
-        self.book = book;
-        self.progress = progress;
         self.library_y = self.list.target();
         self.panel
             .retain_visible(&mut self.window, store, self.library_y);
+        self.nav.origin = None;
+        self.nav.hit = None;
+        self.nav.target = 0;
+        self.nav.scan = None;
+        self.load(store, store.at(index)?)?;
+        self.show(Screen::Reading, 0);
+        Ok(())
+    }
+
+    fn load(&mut self, store: &Store<impl Backend>, book: Meta) -> Result<()> {
+        let progress = store.progress(book.id)?;
+        let markdown = store.markdown(book.id)?;
+        self.state = store.reading_state(book.id)?;
+        self.book = book;
+        self.progress = progress;
+        self.nav.keyboard.reset();
         self.pages.clear();
         self.panel.forget_titles();
         self.dirty_since = None;
-        self.reflow()?;
-        self.show(Screen::Reading, 0);
-        Ok(())
+        self.window.set_markdown(markdown);
+        self.reflow()
     }
 
     fn save(&mut self, store: &mut Store<impl Backend>) -> Result<()> {
@@ -289,6 +372,11 @@ impl<'a> Reader<'a> {
     }
 
     fn track_position(&mut self, now: u32) {
+        // The preview may scroll freely. Only Read commits its new position.
+        if self.screen == Screen::Results {
+            self.invalidate();
+            return;
+        }
         let p = self.window.position();
         let state = if self.window.at_end() {
             ReadingState::Finished
@@ -317,7 +405,7 @@ impl<'a> Reader<'a> {
     }
 
     pub fn turn_time(&mut self, store: &mut Store<impl Backend>, dt: u32, now: u32) -> Result<()> {
-        if self.paused || matches!(self.screen, Screen::Error(_)) {
+        if self.paused || self.waiting_for_retry() {
             return Ok(());
         }
         self.redraw |= self.transfer.expire(now);
@@ -352,14 +440,32 @@ impl<'a> Reader<'a> {
         if !self.pending() {
             return Ok(Step::Idle);
         }
+        if matches!(self.screen, Screen::Resolving | Screen::Searching) {
+            self.step_navigation(store)?;
+            return Ok(Step::Seek);
+        }
         let visible = self.window.ready();
         let step = {
             let mut source = self.pages.bind(store.document(self.book.id)?);
-            self.window.step(engine, &mut source, budget)?
+            self.window.step(engine, &mut source, budget)
         };
+        if matches!(step, Err(TextError::Io))
+            && matches!(
+                store.overlay(self.book.id),
+                Err(StorageError::Corrupt | StorageError::Missing)
+            )
+        {
+            self.show(Screen::DamagedEdits, 0);
+            return Ok(Step::Idle);
+        }
+        let step = step?;
         if !visible && self.window.ready() {
             self.track_position(self.now);
             self.redraw = true;
+        } else if !visible && matches!(self.screen, Screen::Reading | Screen::Results) {
+            let percent = self.window.seek_progress();
+            self.redraw |= self.nav.percent != percent;
+            self.nav.percent = percent;
         }
         self.prefetch = step != Step::Idle;
         Ok(step)
@@ -367,7 +473,7 @@ impl<'a> Reader<'a> {
 
     fn turn(&mut self, delta: i16, now: u32, count: usize) {
         let limit = match self.screen {
-            Screen::Reading => {
+            Screen::Reading | Screen::Results => {
                 if self.at_scroll_limit(i32::from(delta)) {
                     self.motion.stop();
                 } else if self.window.ready() && self.window.scrollable() {
@@ -377,8 +483,13 @@ impl<'a> Reader<'a> {
             }
             Screen::Library => list_max(count),
             Screen::Menu => list_max(MENU_ITEMS.len()),
+            Screen::ChooseTarget => list_max(self.nav.candidates().len()),
             Screen::Marks => list_max(self.progress.count as usize),
-            Screen::Size => list_max(SIZES.len()),
+            Screen::Size => list_max(TEXT_OPTIONS),
+            Screen::Link(_) => {
+                self.list.turn(delta, INFO_STEP * 2, self.panel.link_max());
+                return;
+            }
             Screen::Details => {
                 self.list.turn(delta, INFO_STEP * 2, self.panel.info_max());
                 return;
@@ -394,10 +505,15 @@ impl<'a> Reader<'a> {
         if !(0..466).contains(&x) || !(0..466).contains(&y) {
             return false;
         }
-        if self.list.moving() && (self.list.target() - self.list.y()).abs() > 3 {
+        // The link's close button stays fixed while its destination scrolls.
+        if !matches!(self.screen, Screen::Link(_))
+            && self.list.moving()
+            && (self.list.target() - self.list.y()).abs() > 3
+        {
             return false;
         }
-        if let Some((a, b, t)) = self.transition
+        if self.screen != Screen::Keyboard
+            && let Some((a, b, t)) = self.transition
             && now.wrapping_sub(t) < 350
             && i32::from(x - a).pow(2) + i32::from(y - b).pow(2) <= 53 * 53
         {
@@ -417,10 +533,16 @@ impl<'a> Reader<'a> {
         self.now = now;
         match event {
             Input::Pause => {
+                if self.screen == Screen::Searching {
+                    self.screen = Screen::Paused;
+                }
+                self.nav.keyboard.cancel();
                 self.paused = true;
                 self.motion.stop();
                 self.list.reset(self.list.target());
-                self.save(store)?;
+                if self.saving() {
+                    self.save(store)?;
+                }
                 return Ok(false);
             }
             Input::Resume => {
@@ -487,11 +609,30 @@ impl<'a> Reader<'a> {
     fn back(&mut self, store: &mut Store<impl Backend>) -> Result<()> {
         match self.screen {
             Screen::Library => {}
+            Screen::Reading if self.nav.origin.is_some() => self.return_from_link(store)?,
             Screen::Reading => {
                 self.save(store)?;
                 self.library(store.len());
             }
-            Screen::Error(_) => self.library(store.len()),
+            Screen::Error(_) | Screen::PendingUpdate | Screen::DamagedEdits => {
+                self.library(store.len())
+            }
+            Screen::TaskError { .. } => self.show(Screen::Reading, 0),
+            Screen::Link(_) => {
+                self.panel.forget_titles();
+                self.show(Screen::Reading, 0);
+            }
+            Screen::Keyboard => {
+                self.cancel_navigation();
+                self.menu();
+            }
+            Screen::Searching
+            | Screen::Paused
+            | Screen::Resolving
+            | Screen::ChooseTarget
+            | Screen::Results
+            | Screen::Missing
+            | Screen::SearchError => self.cancel_navigation(),
             Screen::Menu => self.show(Screen::Reading, 0),
             Screen::Mark => self.show(Screen::Marks, self.marks_y),
             Screen::ConfirmRemove => self.show(Screen::Mark, 0),
@@ -535,6 +676,7 @@ impl<'a> Reader<'a> {
                 }
             }
             MenuItem::Bookmarks => self.show(Screen::Marks, 0),
+            MenuItem::Search => self.show(Screen::Keyboard, 0),
             MenuItem::Size => {
                 self.show(Screen::Size, if self.progress.px == 32 { PITCH } else { 0 })
             }
@@ -543,6 +685,20 @@ impl<'a> Reader<'a> {
             MenuItem::Delete => self.show(Screen::ConfirmDelete, 0),
         }
         Ok(())
+    }
+
+    // Retry the requested value, even if a failed write already reached NAND.
+    // Saving the reading position is independent from changing a checkbox.
+    fn set_task(&mut self, store: &mut Store<impl Backend>, offset: u32, value: u8) {
+        if let Err(error) = store.patch_task(self.book.id, offset, value) {
+            let full = error == StorageError::PatchLimit;
+            self.show(Screen::TaskError { offset, value, full }, 0);
+            return;
+        }
+        self.pages.clear();
+        self.window.set_task_checked(offset, value != b' ');
+        self.panel.forget_titles();
+        self.show(Screen::Reading, 0);
     }
 
     fn tap(&mut self, x: i32, y: i32, now: u32, store: &mut Store<impl Backend>) -> Result<()> {
@@ -558,13 +714,53 @@ impl<'a> Reader<'a> {
                 self.menu_y = 0;
                 self.menu();
             }
-            Screen::Reading => self.motion.stop(),
+            Screen::Reading if self.book.len != 0 && !self.window.ready() && hit(LINK_CLOSE) => {
+                self.back(store)?
+            }
+            Screen::Reading
+                if self.nav.origin.is_some()
+                    && (self.window.ready() || self.book.len == 0)
+                    && hit(RETURN) =>
+            {
+                self.return_from_link(store)?;
+            }
+            Screen::Reading => {
+                if self.motion.moving() {
+                    self.motion.stop();
+                } else if self.window.ready()
+                    && let Some((at, len)) = self.window.link_at(x, y)
+                {
+                    self.follow_link(store, at, len)?;
+                } else if let Some((at, value)) = self.window.task_at(x, y) {
+                    self.set_task(store, at, value);
+                }
+            }
+            Screen::TaskError { offset, value, full } => {
+                if (full && hit(ERROR_BACK)) || (!full && hit(LEFT)) {
+                    self.back(store)?;
+                } else if !full && hit(RIGHT) {
+                    self.set_task(store, offset, value);
+                }
+            }
+            Screen::PendingUpdate | Screen::DamagedEdits if hit(LINK_CLOSE) => self.back(store)?,
+            Screen::Keyboard
+            | Screen::Searching
+            | Screen::Paused
+            | Screen::Resolving
+            | Screen::Results
+            | Screen::Missing
+            | Screen::SearchError => self.navigation_tap(store, x, y)?,
+            Screen::Link(_) if hit(LINK_CLOSE) => self.back(store)?,
             Screen::Library => {
                 if let Some(i) = list(store.len(), true, self.list.y()) {
                     self.open(store, i)?;
                 }
             }
-            Screen::Menu | Screen::Size | Screen::Details | Screen::Marks
+            Screen::Menu
+            | Screen::Size
+            | Screen::Details
+            | Screen::Marks
+            | Screen::ChooseTarget
                 if hit(BACK) && !(self.screen == Screen::Marks && self.progress.count == 0) =>
             {
                 self.back(store)?
@@ -574,21 +770,14 @@ impl<'a> Reader<'a> {
                     self.menu_item(MENU_ITEMS[i], now, store)?;
                 }
             }
+            Screen::ChooseTarget => {
+                if let Some(i) = list(self.nav.candidates().len(), false, self.list.y()) {
+                    self.choose_target(store, i)?;
+                }
+            }
             Screen::Size => {
-                if let Some(i) = list(SIZES.len(), false, self.list.y()) {
-                    if self.progress.px != SIZES[i] {
-                        self.progress.px = SIZES[i];
-                        if self.state == ReadingState::Finished
-                            && self.book.len > 0
-                            && self.window.scrollable()
-                        {
-                            self.progress.byte_offset = self.window.bookmark_offset();
-                        }
-                        self.progress.offset_y = 0;
-                        self.progress.restart = 0;
-                        self.dirty_since = Some(now);
-                        self.reflow()?;
-                    }
+                if let Some(i) = list(TEXT_OPTIONS, false, self.list.y()) {
+                    self.text_option(i, now, store)?;
                     self.menu();
                 }
             }
@@ -605,7 +794,7 @@ impl<'a> Reader<'a> {
                 if hit(MARK_BACK) {
                     self.back(store)?;
                 } else if hit(GOTO) {
-                    self.jump(self.progress.bookmarks[self.mark], now);
+                    self.jump(self.progress.bookmarks[self.mark]);
                 } else if hit(REMOVE) {
                     self.show(Screen::ConfirmRemove, 0);
                 }
@@ -613,7 +802,7 @@ impl<'a> Reader<'a> {
             Screen::ConfirmRemove | Screen::ConfirmDelete | Screen::ConfirmStart if hit(CANCEL) => {
                 self.back(store)?
             }
-            Screen::ConfirmStart if hit(CONFIRM) => self.jump(0, now),
+            Screen::ConfirmStart if hit(CONFIRM) => self.jump(0),
             Screen::ConfirmRemove if hit(CONFIRM) => {
                 let count = self.progress.count as usize;
                 self.progress
@@ -626,8 +815,19 @@ impl<'a> Reader<'a> {
                 self.menu();
             }
             Screen::ConfirmDelete if hit(CONFIRM) => {
-                store.delete(self.book.id, self.book.version)?;
-                self.library(store.len());
+                match store.delete_deferred(self.book.id, self.book.version) {
+                    Ok(()) => self.library(store.len()),
+                    Err(StorageError::Busy) => {
+                        self.save(store)?;
+                        let screen = if store.has_pending_update(self.book.id) {
+                            Screen::PendingUpdate
+                        } else {
+                            Screen::Error(locale::BUSY)
+                        };
+                        self.show(screen, 0);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
             Screen::Error(_) => {
                 if self.dirty_since.is_some() {
@@ -646,14 +846,21 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn jump(&mut self, byte_offset: u32, now: u32) {
-        self.progress.byte_offset = byte_offset;
-        self.progress.offset_y = 0;
-        self.progress.restart = 0;
-        self.state = ReadingState::Reading;
-        self.dirty_since = Some(now);
-        self.window.seek_to(position(self.progress), 0);
+    // Keep the last reading position until prepare() has a complete viewport.
+    // Cancelling a pending jump must not overwrite progress in the target book.
+    fn seek(&mut self, byte_offset: u32) {
+        self.window.seek_to(
+            ScrollPosition {
+                byte_offset,
+                offset_y: Q16::default(),
+            },
+            0,
+        );
         self.prefetch = self.book.len != 0;
+    }
+
+    fn jump(&mut self, byte_offset: u32) {
+        self.seek(byte_offset);
         self.show(Screen::Reading, 0);
     }
 }

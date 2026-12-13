@@ -336,3 +336,49 @@ fn empty_files_and_interior_blank_lines() {
         });
     }
 }
+
+#[test]
+#[ignore = "requires SANS32_FONT"]
+fn only_rows_with_fully_visible_checkboxes_accept_taps() {
+    let task = "- [ ] Test 1234567\n";
+    let text = task.repeat(40);
+    for px in [20, 32] {
+        with_window(&text, px, 0, |window, engine| {
+            window.set_markdown(true);
+            settle(window, engine, &text);
+            assert_eq!(window.task_at(233, 141), Some((3, b'x')));
+            assert!(window.advance(Q16::pixels(115)));
+            settle(window, engine, &text);
+            assert_eq!(window.task_at(233, 48), None);
+            assert_eq!(window.task_at(233, 399), None);
+            assert_eq!(window.task_at(233, 233), Some((3 * task.len() as u32 + 3, b'x')));
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires SANS32_FONT"]
+fn opening_a_long_paragraph_reports_scan_progress_and_finishes_only_when_ready() {
+    let text = "word ".repeat(1200);
+    for markdown in [false, true] {
+        with_window(&text, 32, 4096, |window, engine| {
+            window.set_markdown(markdown);
+            let mut source = text.as_bytes();
+            let mut progress = 0;
+            for i in 0..5000 {
+                window.step(engine, &mut source, 8).unwrap();
+                let next = window.seek_progress();
+                assert!(next >= progress, "{progress} -> {next}");
+                assert_eq!(next == 100, window.ready());
+                if i == 1 {
+                    assert!(next > 0);
+                }
+                if window.ready() {
+                    return;
+                }
+                progress = next;
+            }
+            panic!("window did not become ready");
+        });
+    }
+}

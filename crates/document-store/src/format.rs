@@ -7,8 +7,20 @@ pub const NEXT_SERIAL: usize = 12;
 pub const END: usize = 16;
 pub const UNFINISHED: usize = 20;
 pub const PHASE: usize = 21;
+// Reserved bytes between the original FMR3 headers. A transaction ID identifies
+// a request, never a document revision. The last receipt survives lost replies.
+pub const POLICY: usize = 22;
+pub const FORMAT: usize = 23;
+pub const PENDING_TX: usize = 24;
+pub const EXPECT_BASE: usize = 32;
 pub const PENDING: usize = 64;
+pub const LAST_TX: usize = 152;
 pub const RETIRED: usize = 160;
+pub const LAST_ID: usize = 248;
+pub const EXPECT_PATCH: usize = 252;
+pub const HAS_PATCH: usize = 284;
+pub const EXPECT_FORMAT: usize = 285;
+pub const HAS_MARKER: usize = 286;
 pub const FIRST: usize = 320;
 pub const REC: usize = 168;
 // Reserved bytes of a published FMR3 record, ignored by older readers.
@@ -16,7 +28,12 @@ pub const REC: usize = 168;
 pub const DOC_CRC: usize = 84;
 pub const DOC_FLAGS: usize = 99;
 pub const HAS_CRC: u8 = 4;
+pub const MARKDOWN: u8 = 8;
+pub const OVERLAY: u8 = 0x30;
 const STATE_BITS: u8 = 3;
+const PROGRESS: usize = 88;
+const OFFSET_Y: usize = 4;
+const RESTART: usize = 76;
 pub const TAIL: usize = FIRST + MAX_DOCS * REC;
 pub const ENTRY: usize = 44;
 pub const PAGE: u32 = 24;
@@ -34,6 +51,22 @@ pub fn put(data: &mut [u8], at: usize, n: u32) {
 
 pub fn slot(index: usize) -> usize {
     FIRST + REC * index
+}
+
+/// A mode change invalidates visual line boundaries, not source byte anchors.
+/// Apply it in the same root transaction as the rest of the document settings.
+pub fn change_markdown(root: &mut [u8], at: usize, enabled: bool) -> bool {
+    let flags = &mut root[at + DOC_FLAGS];
+    if (*flags & MARKDOWN != 0) == enabled {
+        return false;
+    }
+    *flags ^= MARKDOWN;
+    // Older records may only carry evidence of reading in the vertical offset.
+    ReadingState::read(root, at).write(root, at);
+    let data = &mut root[at + PROGRESS..at + REC];
+    put(data, RESTART, 0);
+    put(data, OFFSET_Y, 0);
+    true
 }
 
 #[derive(Clone, Copy, Default)]
@@ -90,7 +123,7 @@ impl Header {
     }
 
     pub fn title(&self) -> Name {
-        Name::new(b't', self.meta.id, self.title_bank, 0)
+        Name::title(self.meta.id, self.title_bank)
     }
 
     pub fn page(&self, number: u32) -> Name {
@@ -104,14 +137,13 @@ impl Header {
 
 impl ReadingState {
     pub(crate) fn read(root: &[u8], at: usize) -> Self {
+        let data = &root[at + PROGRESS..at + REC];
         match root[at + DOC_FLAGS] & STATE_BITS {
             1 => Self::New,
             2 => Self::Reading,
             3 => Self::Finished,
             // Legacy progress can only demonstrate a previous opening by its position or marks.
-            _ if word(root, at + 88) != 0 || word(root, at + 92) != 0 || root[at + 98] != 0 => {
-                Self::Reading
-            }
+            _ if word(data, 0) != 0 || word(data, OFFSET_Y) != 0 || data[10] != 0 => Self::Reading,
             _ => Self::New,
         }
     }
@@ -123,11 +155,11 @@ impl ReadingState {
 
 impl Progress {
     pub(crate) fn read(root: &[u8], at: usize) -> Self {
-        let data = &root[at + 88..at + REC];
+        let data = &root[at + PROGRESS..at + REC];
         Self {
             byte_offset: word(data, 0),
-            restart: word(data, 76),
-            offset_y: word(data, 4) as i32,
+            restart: word(data, RESTART),
+            offset_y: word(data, OFFSET_Y) as i32,
             px: u16::from_le_bytes([data[8], data[9]]),
             count: data[10],
             bookmarks: core::array::from_fn(|i| word(data, 12 + i * 4)),
@@ -135,10 +167,10 @@ impl Progress {
     }
 
     pub(crate) fn write(&self, root: &mut [u8], at: usize) {
-        let data = &mut root[at + 88..at + REC];
+        let data = &mut root[at + PROGRESS..at + REC];
         put(data, 0, self.byte_offset);
-        put(data, 76, self.restart);
-        put(data, 4, self.offset_y as u32);
+        put(data, RESTART, self.restart);
+        put(data, OFFSET_Y, self.offset_y as u32);
         data[8..10].copy_from_slice(&self.px.to_le_bytes());
         data[10] = self.count;
         for (i, &offset) in self.bookmarks.iter().enumerate() {
@@ -220,8 +252,17 @@ impl Name {
         Self::new(b'b', serial, 0, 0)
     }
 
+    pub fn title(id: u32, bank: u8) -> Self {
+        Self::new(b't', id, bank, 0)
+    }
+
+    pub fn overlay(id: u32, bank: u8) -> Self {
+        Self::new(b'o', id, bank >> 4, 0)
+    }
+
     pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.0).unwrap()
+        // Names contain only an ASCII prefix and hex digits.
+        core::str::from_utf8(&self.0).unwrap_or_else(|_| unreachable!())
     }
 }
 

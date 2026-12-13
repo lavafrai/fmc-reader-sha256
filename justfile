@@ -1,15 +1,18 @@
 set script-interpreter := ["uv", "run", "-q", "python"]
 
 [arg("ru", long, value="locale-ru")]
-build ru="": (_app "build" ru)
+[arg("haptic", long, value="haptic")]
+build ru="" haptic="": (_app "build" ru haptic)
 
 [arg("ru", long, value="locale-ru")]
-build-diagnostics ru="": (_app "build-diagnostics" ru)
+[arg("haptic", long, value="haptic")]
+build-diagnostics ru="" haptic="": (_app "build-diagnostics" ru haptic)
 
-select: (_app "select" "")
+select: (_app "select" "" "")
 
 [arg("ru", long, value="locale-ru")]
-run ru="": (_app "run" ru)
+[arg("haptic", long, value="haptic")]
+run ru="" haptic="": (_app "run" ru haptic)
 
 [script]
 cli:
@@ -52,7 +55,7 @@ setup:
     check_call(["cargo", "fetch", "--locked"])
 
 [script]
-_app $action $language:
+_app $action $language $haptic:
     import json
     import os
     import sys
@@ -110,13 +113,17 @@ _app $action $language:
 
     diagnostics = action == "build-diagnostics"
     flags = ["--features", "diagnostics"] if diagnostics else []
-    if language:
-        flags.extend(["--features", language])
+    haptic = os.environ.get("haptic", "")
+    for feature in (language, haptic):
+        if feature:
+            flags.extend(["--features", feature])
     command("cargo", "build", "--release", "--locked", *flags)
 
     suffix = "-diagnostics" if diagnostics else ""
     if language:
         suffix += "-ru"
+    if haptic:
+        suffix += "-haptic"
     with TemporaryDirectory(dir=target) as tmp:
         image = Path(tmp) / f"{app}.bin"
         package = Path(tmp) / f"{app}{suffix}.wp2app"
@@ -138,7 +145,7 @@ _app $action $language:
         image.write_bytes(raw)
         command(
             *wp2, "pack", image,
-            "--elf", elf, "--name", "Reader", "--version", "405", "--output", package,
+            "--elf", elf, "--name", "Reader", "--version", "503", "--output", package,
         )
         info = json.loads(command(*wp2, "info", package, capture=True))
         if info["image_size"] > 128 * 1024:

@@ -1,5 +1,4 @@
 use cmf_wp2_app::Api;
-use document_store::{Backend, Result, Sdk};
 use fmc_reader::reader::Reader;
 use reader_text::{Error, ReadAt};
 
@@ -27,7 +26,7 @@ pub static READER_IO_MAX_MS: core::sync::atomic::AtomicU32 = core::sync::atomic:
 #[unsafe(no_mangle)]
 pub static READER_OPEN_MS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-fn measure<T>(_api: &Api, read: impl FnOnce() -> T) -> T {
+pub(super) fn measure<T>(_api: &Api, read: impl FnOnce() -> T) -> T {
     #[cfg(feature = "diagnostics")]
     let start = _api.now();
     let value = read();
@@ -45,36 +44,23 @@ impl ReadAt for Timed<NandFont> {
     fn len(&self) -> u32 {
         self.0.len()
     }
-    fn read_at(&mut self, offset: u32, dst: &mut [u8]) -> core::result::Result<(), Error> {
+    fn read_at(&mut self, offset: u32, dst: &mut [u8]) -> Result<(), Error> {
         measure(self.1, || self.0.read_at(offset, dst))
     }
 }
 
-impl Backend for Timed<Sdk> {
-    fn read(&mut self, name: &str, offset: u32, dst: &mut [u8]) -> Result<usize> {
-        measure(self.1, || self.0.read(name, offset, dst))
-    }
-    fn load(&mut self, dst: &mut [u8]) -> Result<usize> {
-        self.0.load(dst)
-    }
-    fn save(&mut self, data: &[u8]) -> Result<()> {
-        self.0.save(data)
-    }
-    fn write(&mut self, name: &str, data: &[u8], append: bool) -> Result<()> {
-        self.0.write(name, data, append)
-    }
-    fn delete(&mut self, name: &str) -> Result<()> {
-        self.0.delete(name)
-    }
-}
+// The emulator reads the ring between frames. Keep the optional diagnostic
+// build inside the same 128 KiB loader image, including BSS.
+#[cfg(feature = "diagnostics")]
+const SAMPLES: usize = 16;
 
 #[cfg(feature = "diagnostics")]
 #[unsafe(no_mangle)]
-pub static mut READER_TIMING: [u32; 1281] = [0; 1281];
+pub static mut READER_TIMING: [u32; 1 + 10 * SAMPLES] = [0; 1 + 10 * SAMPLES];
 
 #[cfg(feature = "diagnostics")]
 #[unsafe(no_mangle)]
-pub static mut READER_PRESENT_MS: [u32; 128] = [0; 128];
+pub static mut READER_PRESENT_MS: [u32; SAMPLES] = [0; SAMPLES];
 
 #[derive(Default)]
 pub(super) struct Timing {
@@ -132,13 +118,13 @@ impl Timing {
             unsafe {
                 let p = core::ptr::addr_of_mut!(READER_TIMING).cast::<u32>();
                 let count = p.read_volatile();
-                let dst = p.add(1 + (count as usize % 128) * 10);
+                let dst = p.add(1 + (count as usize % SAMPLES) * 10);
                 for (i, &v) in self.sample.iter().enumerate() {
                     dst.add(i).write_volatile(v);
                 }
                 core::ptr::addr_of_mut!(READER_PRESENT_MS)
                     .cast::<u32>()
-                    .add(count as usize % 128)
+                    .add(count as usize % SAMPLES)
                     .write_volatile(self.presented_at);
                 p.write_volatile(count.wrapping_add(1));
             }

@@ -15,7 +15,7 @@ impl Q16 {
     }
 
     pub fn scaled(self, px: u16, native: u16) -> Result<Self, Error> {
-        if px == 0 || px > native {
+        if !scale::valid_size(px, native) {
             return Err(Error::InvalidSize);
         }
 
@@ -60,8 +60,8 @@ impl Raster {
             advance: Q16(glyph.advance).scaled(px, native)?,
             left: Q16::pixels(glyph.x).scaled(px, native)?,
             top: Q16::pixels(top).scaled(px, native)?,
-            width: scale::dimension(glyph.width, px, native),
-            height: scale::dimension(glyph.height, px, native),
+            width: scale::checked_dimension(glyph.width, px, native)?,
+            height: scale::checked_dimension(glyph.height, px, native)?,
         })
     }
 }

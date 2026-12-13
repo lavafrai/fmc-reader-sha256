@@ -15,6 +15,7 @@ fn cli_process_over_sim_channel() -> Result<()> {
     let dir = Files::new();
     let content = text(110_000);
     std::fs::write(dir.0.join("book.txt"), &content)?;
+    std::fs::write(dir.0.join("notes.md"), b"# Test")?;
     let socket = TcpListener::bind("127.0.0.1:0")?;
     let address = socket.local_addr()?.to_string();
     let mut store = [0; STORE_BYTES];
@@ -25,12 +26,17 @@ fn cli_process_over_sim_channel() -> Result<()> {
         &["info"][..],
         &["put", "book.txt", "--title", "Повесть"],
         &["list"],
-        &["rename", "1", "Библиотека", "--if-version", "1"],
-        &["update", "1", "book.txt", "--if-version", "2"],
-        &["update", "1", "book.txt", "--repair", "--if-version", "2"],
+        &["rename", "1", "Библиотека"],
+        &["update", "1", "book.txt"],
+        &["update", "1", "book.txt", "--repair"],
         &["get", "1", "--output", "out.txt"],
+        &["get", "1", "--base", "--output", "original.txt"],
         &["verify", "1"],
-        &["delete", "1", "--if-version", "3"],
+        &["delete", "1"],
+        &["put", "notes.md"],
+        &["update", "2", "notes.md", "--format", "plain"],
+        &["put", "notes.md", "--format", "markdown"],
+        &["delete", "2"],
         &["gc"],
         &["abort"],
     ] {
@@ -73,8 +79,12 @@ fn cli_process_over_sim_channel() -> Result<()> {
         }
         assert!(child.wait()?.success(), "{args:?}");
         assert!(!channel.server.active(), "{args:?} left access open");
+        if args.contains(&"notes.md") {
+            assert_eq!(channel.store.markdown(2), Ok(!args.contains(&"plain")));
+        }
     }
     assert!(channel.store.is_empty());
     assert_eq!(std::fs::read(dir.0.join("out.txt"))?, content);
+    assert_eq!(std::fs::read(dir.0.join("original.txt"))?, content);
     Ok(())
 }

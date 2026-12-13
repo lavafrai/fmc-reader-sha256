@@ -22,6 +22,12 @@ impl<'a> Pages<'a> {
         }
     }
 
+    // During sync the document is closed. Borrow its storage for LZ4 history.
+    pub fn history(&mut self) -> &mut [u8] {
+        self.clear();
+        self.bytes
+    }
+
     pub fn clear(&mut self) {
         self.tags.fill(u32::MAX);
     }

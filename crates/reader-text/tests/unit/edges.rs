@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn preview_fades_at_the_controls_and_restores_full_height() {
+    let mut pixels = [0; 466];
+    let mut surface = Surface::new(&mut pixels, 1, 466, false).unwrap();
+    let original = surface.reading_color(0xffff, 320);
+    surface.set_reading_area(90, 320);
+    assert_eq!(surface.reading_color(0xffff, 90), 0);
+    assert_eq!(surface.reading_color(0xffff, 200), 0xffff);
+    assert_eq!(surface.reading_color(0xffff, 320), 0);
+    assert!(surface.reading_color(0xffff, 308) < original);
+    surface.set_reading_area(0, 466);
+    assert_eq!(surface.reading_color(0xffff, 320), original);
+}
+
+#[test]
 fn fading_gray_keeps_red_and_blue_equal_through_every_step() {
     for level in 0..=256 {
         let foreground = dim(0xffff, level);

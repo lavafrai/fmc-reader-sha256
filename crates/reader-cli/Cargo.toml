@@ -19,5 +19,9 @@ aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 crc32fast = "1"
 
+[target.'cfg(windows)'.dependencies]
+# Same WinRT bindings as btleplug 0.11, for GattSession::MaxPduSize.
+windows = { version = "0.61", features = ["Devices_Bluetooth_GenericAttributeProfile"] }
+
 [dev-dependencies]
 document-store = { path = "../document-store", features = ["std"] }

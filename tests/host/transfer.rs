@@ -1,6 +1,6 @@
 use super::reader::{frame, run_reader};
 use document_store::{Ram, Store, digest};
-use document_sync::{Header, Server, op};
+use document_sync::{Header, SNAPSHOT_BYTES, Server, op};
 use fmc_reader::reader::Input;
 
 const LIME: u16 = 0xd7ce;
@@ -13,12 +13,23 @@ fn send(server: &mut Server, store: &mut Store<Ram>, seq: u32, op: u8, data: &[u
         server.receive(store, packet, 0);
         part += 1;
     }
+    assert!(server.outgoing().is_some());
     while let Some(reply) = server.outgoing() {
         if op != op::HELLO {
             assert_eq!(reply[3], 0);
         }
         server.sent();
     }
+}
+
+fn create(tx: u64, length: u32, hash: [u8; 32], title: &str) -> Vec<u8> {
+    let mut request = tx.to_le_bytes().to_vec();
+    request.extend([0; SNAPSHOT_BYTES]);
+    request.extend(length.to_le_bytes());
+    request.extend(hash);
+    request.extend([0, 0, 0]);
+    request.extend(title.as_bytes());
+    request
 }
 
 #[test]
@@ -39,7 +50,7 @@ fn transfer_redraws_on_progress_and_only_confirms_a_committed_book() {
         let source = [b'a'; 4000];
         let length = (source.len() as u32).to_le_bytes();
         let hash = digest(&source);
-        let begin = [&[0; 8][..], &length, &hash, b"Lorem ipsum"].concat();
+        let begin = create(1, source.len() as u32, hash, "Lorem ipsum");
         let offer = [&[0; 4][..], &length, &hash].concat();
         send(&mut server, &mut store, 1, op::BEGIN, &begin);
         reader.sync_progress(&server, u32::MAX - 99);
@@ -130,13 +141,19 @@ fn transfer_redraws_on_progress_and_only_confirms_a_committed_book() {
 
         send(&mut server, &mut store, 0, op::HELLO, &[]);
         server.approve(true);
-        let read = [1u32, 1, 0, 1250].map(u32::to_le_bytes).concat();
+        let read = [
+            &1u32.to_le_bytes()[..],
+            &hash,
+            &0u32.to_le_bytes(),
+            &1250u32.to_le_bytes(),
+        ]
+        .concat();
         send(&mut server, &mut store, 1, op::READ, &read);
         reader.sync_progress(&server, 11730);
         frame(&mut reader, &mut store, &server, engine, "download");
 
         // The first bytes of a large upload show a non-zero fraction and a low rate.
-        let large = [&[0; 8][..], &1_000_000u32.to_le_bytes(), &[0; 32], b"Notes"].concat();
+        let large = create(2, 1_000_000, [0; 32], "Notes");
         let block = [b'b'; 4000];
         let offer = [&[0; 4][..], &length, &digest(&block)].concat();
         send(&mut server, &mut store, 2, op::BEGIN, &large);

@@ -1,5 +1,6 @@
 use crate::cache::GlyphKey;
 use crate::metrics::Raster;
+use crate::style::{Style, em, runs};
 use crate::{
     CacheStats, Error, Font, FontMetrics, Glyph, GlyphCache, LineMetrics, PageStats, Paged, Q16,
     ReadAt, scale,
@@ -56,7 +57,7 @@ impl<'a, R: ReadAt> Engine<'a, R> {
     }
 
     pub(crate) fn check_size(&self, px: u16) -> Result<(), Error> {
-        if px == 0 || px > self.font.metrics().px {
+        if !scale::valid_size(px, self.font.metrics().px) {
             return Err(Error::InvalidSize);
         }
         Ok(())
@@ -79,32 +80,33 @@ impl<'a, R: ReadAt> Engine<'a, R> {
     }
 
     /// Composition uses exactly the same placement rules as the metric cursor.
-    pub(crate) fn walk(
-        &mut self,
-        text: &str,
-        px: u16,
-        emit: impl FnMut(i32, i32, Raster, &[u8]) -> Result<(), Error>,
-    ) -> Result<LineMetrics, Error> {
-        let mut state = Checkpoint::new(self.font_id, px);
-        self.walk_from(text, &mut state, emit)
-    }
-
     pub(crate) fn walk_from(
         &mut self,
         text: &str,
         state: &mut Checkpoint,
-        mut emit: impl FnMut(i32, i32, Raster, &[u8]) -> Result<(), Error>,
+        styles: &[u8],
+        offset: usize,
+        mut emit: impl FnMut(Placement, Raster, &[u8]) -> Result<(), Error>,
     ) -> Result<LineMetrics, Error> {
         if self.font_id != state.font_id {
             return Err(Error::InvalidCheckpoint);
         }
-        for character in text.chars() {
-            let index = self.cache_glyph(state.key(character), state.px)?;
-            let (glyph, mask) = self.cache.get(index);
-            let (x, y) = state.place(&self.font, self.source, glyph)?;
-            if glyph.width > 0 && glyph.height > 0 {
-                emit(x, y, glyph, mask)?;
+        let mut ranges = runs(styles);
+        let mut active = ranges.next();
+        for (i, character) in text.char_indices() {
+            let pos = offset + i;
+            while active.is_some_and(|r| pos >= usize::from(r.end())) {
+                active = ranges.next();
             }
+            let style = active
+                .filter(|r| pos >= usize::from(r.start()))
+                .map(|r| r.style())
+                .unwrap_or_default();
+            let px = style.glyph_px(state.px);
+            let index = self.cache_glyph(state.key(character, px), px)?;
+            let (glyph, mask) = self.cache.get(index);
+            let at = state.place(&self.font, self.source, glyph, style)?;
+            emit(at, glyph, mask)?;
         }
         Ok(state.metrics)
     }
@@ -116,6 +118,17 @@ impl<'a, R: ReadAt> Engine<'a, R> {
             return crate::placeholder::metrics(self.font.metrics().px);
         }
         glyph
+    }
+
+    pub(crate) fn symbol(&mut self, ch: char, px: u16) -> Result<(Raster, &[u8]), Error> {
+        self.check_size(px)?;
+        let key = GlyphKey {
+            font_id: self.font_id,
+            codepoint: ch as u32,
+            px: px.into(),
+        };
+        let index = self.cache_glyph(key, px)?;
+        Ok(self.cache.get(index))
     }
 
     fn cache_glyph(&mut self, key: GlyphKey, px: u16) -> Result<usize, Error> {
@@ -162,6 +175,7 @@ pub struct Checkpoint {
     font_id: u32,
     px: u16,
     previous_id: u32,
+    previous_style: Style,
     metrics: LineMetrics,
 }
 
@@ -171,15 +185,16 @@ impl Checkpoint {
             font_id,
             px,
             previous_id: 0,
+            previous_style: Style::default(),
             metrics: LineMetrics::default(),
         }
     }
 
-    fn key(&self, character: char) -> GlyphKey {
+    fn key(&self, character: char, px: u16) -> GlyphKey {
         GlyphKey {
             font_id: self.font_id,
             codepoint: character as u32,
-            px: u32::from(self.px),
+            px: u32::from(px),
         }
     }
 
@@ -188,25 +203,131 @@ impl Checkpoint {
         font: &Font,
         source: &mut impl ReadAt,
         glyph: Raster,
-    ) -> Result<(i32, i32), Error> {
+        style: Style,
+    ) -> Result<Placement, Error> {
         // Commit only after every read and checked operation succeeds.
         let mut next = self.metrics;
         let mut pen = next.advance;
-        if self.previous_id != 0 && glyph.id != 0 {
+        let previous = self.previous_style;
+        let code = style.contains(Style::CODE);
+
+        if previous.contains(Style::ITALIC) && !style.contains(Style::ITALIC) {
+            pen = pen.checked_add(Q16::pixels(em(self.px, 3) as i16))?;
+        }
+        if self.previous_id != 0
+            && glyph.id != 0
+            && !code
+            && !previous.contains(Style::CODE)
+            && style.glyph_px(self.px) == previous.glyph_px(self.px)
+        {
             let kern = font.kerning(source, self.previous_id, glyph.id)?;
-            pen = pen.checked_add(Q16(kern).scaled(self.px, font.metrics().px)?)?;
+            pen = pen.checked_add(Q16(kern).scaled(style.glyph_px(self.px), font.metrics().px)?)?;
         }
 
-        let mut origin = (0, 0);
-        if glyph.width > 0 && glyph.height > 0 {
-            origin = (pen.checked_add(glyph.left)?.round(), glyph.top.round());
-            next.include(origin.0, origin.1, glyph.width, glyph.height)?;
+        // Every measured prefix reserves the trailing background inset.
+        // Reclaim it when extending a run so it is paid once per span.
+        let panel = if code { Style::CODE } else { Style::MARK };
+        let inset = if code { 6 } else { 3 };
+        let pad = Q16::pixels(em(self.px, inset) as i16);
+        if style.contains(panel) {
+            pen = if previous.contains(panel) {
+                pen.checked_sub(pad)?
+            } else {
+                pen.checked_add(pad)?
+            };
         }
-        next.advance = pen.checked_add(glyph.advance)?;
+        let mut step = glyph.advance;
+        if code && step.0 > 0 {
+            let cell = i32::from(glyph.width).max(em(self.px, 17));
+            step = Q16::pixels(i16::try_from(cell).map_err(|_| Error::Bounds)?);
+        }
+
+        let mut at = Placement {
+            x: 0,
+            y: 0,
+            style,
+            px: self.px,
+            from: next.advance.round(),
+            width: 0,
+        };
+        if glyph.width > 0 && glyph.height > 0 {
+            at.x = if code && step.0 > 0 {
+                pen.round() + (step.round() - i32::from(glyph.width)) / 2
+            } else {
+                pen.checked_add(glyph.left)?.round()
+            };
+            at.y = glyph.top.round();
+            if style.contains(Style::SUP) {
+                at.y -= em(self.px, 11);
+            } else if style.contains(Style::SUB) {
+                at.y += em(self.px, 5);
+            }
+            if style.contains(Style::BOLD) && step.0 > 0 {
+                step = step.checked_add(Q16::pixels(1))?;
+            }
+        }
+        next.advance = pen.checked_add(step)?;
+        if style.contains(panel) {
+            next.advance = next.advance.checked_add(pad)?;
+        }
+        at.width =
+            u16::try_from((next.advance.round() - at.from).max(0)).map_err(|_| Error::Bounds)?;
+        at.include(&mut next, glyph)?;
 
         self.metrics = next;
         self.previous_id = glyph.id;
-        Ok(origin)
+        self.previous_style = style;
+        Ok(at)
+    }
+}
+
+/// Geometry shared by measurement and composition. The horizontal interval
+/// includes the advance through spaces, e.g. for a continuous strikethrough.
+pub(crate) struct Placement {
+    pub x: i32,
+    pub y: i32,
+    pub style: Style,
+    px: u16,
+    from: i32,
+    width: u16,
+}
+
+impl Placement {
+    pub fn rules(&self) -> impl Iterator<Item = (i32, i32, u16, u16)> {
+        let px = self.px;
+        [
+            (Style::STRIKE, -em(px, 10)),
+            (Style::UNDERLINE | Style::LINK, em(px, 5)),
+        ]
+        .into_iter()
+        .filter(move |&(flags, _)| self.style.intersects(flags) && self.width > 0)
+        .map(move |(_, y)| (self.from, y, self.width, em(px, 2).max(1) as u16))
+    }
+
+    fn include(&self, line: &mut LineMetrics, glyph: Raster) -> Result<(), Error> {
+        if glyph.width > 0 && glyph.height > 0 {
+            let extra = u16::from(self.style.contains(Style::BOLD));
+            let height = glyph.height.checked_add(extra).ok_or(Error::Bounds)?;
+            let bottom = self.y + i32::from(height) - 1;
+            let left = self.style.shear(bottom) >> 5;
+            let right = (self.style.shear(self.y) + 31) >> 5;
+            let width = i32::from(glyph.width) + i32::from(extra) + right - left;
+            line.include(
+                self.x + left,
+                self.y,
+                u16::try_from(width).map_err(|_| Error::Bounds)?,
+                height,
+            )?;
+        }
+        for (x, y, w, h) in self.rules() {
+            line.include(x, y, w, h)?;
+        }
+        if self.style.intersects(Style::CODE | Style::MARK) && self.width > 0 {
+            let top = -em(self.px, 26);
+            let height = u16::try_from(em(self.px, 35)).map_err(|_| Error::Bounds)?;
+            line.include(self.from, top, self.width, height)?;
+        }
+        Ok(())
     }
 }
 
@@ -235,16 +356,22 @@ impl<R: ReadAt> Cursor<'_, '_, R> {
     }
 
     pub fn push(&mut self, character: char) -> Result<LineMetrics, Error> {
-        let key = self.state.key(character);
+        self.push_styled(character, Style::default())
+    }
+
+    /// Styles affect the same Q16 pen and checkpoint as regular glyphs.
+    pub fn push_styled(&mut self, character: char, style: Style) -> Result<LineMetrics, Error> {
+        let px = style.glyph_px(self.state.px);
+        let key = self.state.key(character, px);
         let glyph = match self.engine.cache.peek(key) {
             Some(raster) => raster,
             None => {
                 let header = self.engine.header(key.codepoint)?;
-                Raster::scaled(header, self.state.px, self.engine.font.metrics().px)?
+                Raster::scaled(header, px, self.engine.font.metrics().px)?
             }
         };
         self.state
-            .place(&self.engine.font, self.engine.source, glyph)?;
+            .place(&self.engine.font, self.engine.source, glyph, style)?;
         Ok(self.metrics())
     }
 }

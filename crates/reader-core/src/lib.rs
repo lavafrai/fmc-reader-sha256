@@ -1,5 +1,6 @@
 #![no_std]
 
+pub use reader_layout::{Search, SearchStep, fold};
 mod scroll;
 mod window;
 

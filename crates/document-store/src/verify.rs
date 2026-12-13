@@ -18,6 +18,11 @@ const CRC_NIBBLES: [u32; 16] = {
     table
 };
 
+/// The CRC-32 used by both the SDK storage header and the document list.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    update_crc32(0, bytes)
+}
+
 fn update_crc32(previous: u32, bytes: &[u8]) -> u32 {
     let mut crc = !previous;
     for &byte in bytes {

@@ -1,5 +1,5 @@
-use reader_layout::{Index, KEY_BYTES, Line, Seek, TextLayout};
-use reader_text::{CachedLine, Engine, Error, LinePreparation, Q16, ReadAt, Surface};
+use reader_layout::{Decoration, Index, KEY_BYTES, Line, Markdown, Marker, Seek, TextLayout};
+use reader_text::{CachedLine, Engine, Error, LinePreparation, Q16, ReadAt, Runs, Surface};
 
 use crate::ScrollPosition;
 
@@ -9,9 +9,15 @@ const BOTTOM: i32 = 466 - ANCHOR;
 const INSET: i32 = 85;
 const END_SPAN: i32 = BOTTOM - INSET;
 const SINGLE_SCREEN: i32 = 466 - 2 * INSET;
+// In result mode the bottom controls start at y=317. Leave room for the fade.
+const PREVIEW_SPAN: i32 = 300 - ANCHOR;
+const TASK_SIZE: i32 = 32;
+const TASK_GAP: i32 = 4;
 
 pub struct Slot<'a> {
     info: Line,
+    decoration: Decoration,
+    highlight: (i16, i16),
     raster: CachedLine<'a>,
 }
 
@@ -19,6 +25,8 @@ impl Default for Slot<'_> {
     fn default() -> Self {
         Self {
             info: Line::default(),
+            decoration: Decoration::default(),
+            highlight: (0, 0),
             raster: CachedLine::new(&mut []),
         }
     }
@@ -61,6 +69,8 @@ pub struct LineWindow<'a> {
     pending: Option<Pending<'a>>,
     stride: usize,
     direction: i32,
+    markdown: Option<Markdown>,
+    selection: (u32, u32),
 }
 
 impl<'a> LineWindow<'a> {
@@ -120,6 +130,8 @@ impl<'a> LineWindow<'a> {
             pending: None,
             stride,
             direction: 1,
+            markdown: None,
+            selection: (0, 0),
         })
     }
 
@@ -140,6 +152,7 @@ impl<'a> LineWindow<'a> {
         }
         Self::check_rows(layout, self.capacity())?;
         self.index.reset(length);
+        self.selection = (0, 0);
         self.layout = layout;
         self.length = length;
         self.tail = Tail::Unknown;
@@ -170,7 +183,9 @@ impl<'a> LineWindow<'a> {
         if let Some(pending) = self.pending.take() {
             self.rows[pending.index].raster = pending.work.into_line();
         }
-        if restart != 0 && restart < position.byte_offset {
+        if let Some(state) = &mut self.markdown {
+            *state = self.index.markdown(position.byte_offset);
+        } else if restart != 0 && restart < position.byte_offset {
             self.index.remember(restart);
         }
         self.count = 0;
@@ -179,7 +194,24 @@ impl<'a> LineWindow<'a> {
         self.direction = 1;
         position.byte_offset = position.byte_offset.min(self.length.saturating_sub(1));
         self.position = position;
-        self.seek = (position.byte_offset != 0).then(|| self.index.seek(position.byte_offset));
+        self.seek = (self.markdown.is_none() && position.byte_offset != 0)
+            .then(|| self.index.seek(position.byte_offset));
+    }
+
+    /// Changing format invalidates both the visual breaks and parser landmarks.
+    pub fn set_markdown(&mut self, enabled: bool) {
+        if enabled == self.markdown.is_some() {
+            return;
+        }
+        self.index.reset(self.length);
+        self.markdown = enabled.then(Markdown::default);
+        self.seek_to(
+            ScrollPosition {
+                byte_offset: self.position.byte_offset,
+                offset_y: Q16::default(),
+            },
+            0,
+        )
     }
 
     pub fn at_end(&self) -> bool {
@@ -189,7 +221,14 @@ impl<'a> LineWindow<'a> {
     /// Once ready, a one-screen document needs neither movement nor a rail.
     pub fn scrollable(&self) -> bool {
         self.length != 0
-            && !(self.first() && self.last() && self.height(0..self.count) <= SINGLE_SCREEN)
+            && !(self.first()
+                && self.last()
+                && self.height(0..self.count)
+                    <= if self.selection.1 > 0 {
+                        PREVIEW_SPAN
+                    } else {
+                        SINGLE_SCREEN
+                    })
     }
 
     /// Bookmarks only persist a byte offset. A target on the final line
@@ -231,7 +270,7 @@ impl<'a> LineWindow<'a> {
     }
 
     // Interpolate bytes with eight fractional bits even for one-letter lines.
-    // Each line covers at most KEY_BYTES + BOM + CRLF, excluding the trimmed tail.
+    // Hidden link destinations can span many more bytes than the visible key.
     fn byte_at(&self, distance: i32) -> u64 {
         let mut y = (distance << 8) + (self.position.offset_y.0 >> 8);
         for i in self.anchor..self.count {
@@ -239,8 +278,8 @@ impl<'a> LineWindow<'a> {
             let h = i32::from(line.height);
             if y < h << 8 {
                 let bytes = line.next.min(self.length) - line.start;
-                let fraction = bytes * y as u32 / h as u32;
-                return (u64::from(line.start) << 8) + u64::from(fraction);
+                let fraction = u64::from(bytes) * y as u64 / h as u64;
+                return (u64::from(line.start) << 8) + fraction;
             }
             y -= h << 8;
         }
@@ -295,7 +334,12 @@ impl<'a> LineWindow<'a> {
         if !self.scrollable() {
             return -self.height(0..self.anchor);
         }
-        self.height(self.anchor..self.count) - END_SPAN
+        self.height(self.anchor..self.count)
+            - if self.selection.1 > 0 {
+                PREVIEW_SPAN
+            } else {
+                END_SPAN
+            }
     }
 
     // A seek or reflow may land below the last legal scroll position. Bring
@@ -353,7 +397,9 @@ impl<'a> LineWindow<'a> {
             self.anchor += 1;
         }
         let line = self.rows[slot].info;
-        self.index.remember(line.start);
+        if self.markdown.is_none() {
+            self.index.remember(line.start);
+        }
         if self.count == 0 {
             self.position.byte_offset = line.start;
             self.position.offset_y.0 = self
@@ -404,6 +450,7 @@ impl<'a> LineWindow<'a> {
 
     /// One seek slice, one line break, or at most budget glyphs. No drawing or
     /// callbacks during preparation. The ring contains only published masks.
+    #[inline(never)]
     pub fn step(
         &mut self,
         engine: &mut Engine<impl ReadAt>,
@@ -429,35 +476,119 @@ impl<'a> LineWindow<'a> {
         let Some(before) = self.demand() else {
             return Ok(Step::Idle);
         };
-        if before && self.seek.is_none() {
+        if self.markdown.is_none() && before && self.seek.is_none() {
             self.seek = Some(self.index.seek(self.rows[self.head].info.start - 1));
         } else if !before && self.count != 0 {
             self.seek = None;
         }
-        let (mut line, text) = if let Some(seek) = &mut self.seek {
-            let Some(row) = seek.step_line(
-                &mut self.index,
-                self.layout,
-                engine,
-                source,
-                &mut key,
-                self.stride,
-            )?
-            else {
-                return Ok(Step::Seek);
-            };
-            self.seek = None;
-            row
-        } else {
-            let start = if self.count == 0 {
-                self.position.byte_offset
+        let (mut line, text, px, runs, decoration, highlight) =
+            if let Some(state) = &mut self.markdown {
+                let target = if before {
+                    self.rows[self.head].info.start - 1
+                } else if self.count == 0 {
+                    self.position.byte_offset
+                } else {
+                    self.rows[(self.head + self.count - 1) % self.rows.len()]
+                        .info
+                        .next
+                };
+                if state.offset() != target {
+                    let saved = self.index.markdown(target);
+                    if state.offset() > target || saved.offset() > state.offset() {
+                        *state = saved;
+                    }
+                }
+                if state.skip_to(source, target)? {
+                    self.index.remember_markdown(state);
+                    return Ok(Step::Seek);
+                }
+                self.index.remember_markdown(state);
+                let result = state.line_selected(
+                    self.layout,
+                    engine,
+                    source,
+                    &mut key,
+                    self.stride,
+                    self.selection,
+                )?;
+                if result.line.next <= target {
+                    return Ok(Step::Seek);
+                }
+                (
+                    result.line,
+                    result.text,
+                    result.px,
+                    result.runs,
+                    result.decoration,
+                    result.highlight,
+                )
             } else {
-                self.rows[self.slot(self.count - 1)].info.next
+                let (line, text) = if let Some(seek) = &mut self.seek {
+                    let Some(row) = seek.step_line(
+                        &mut self.index,
+                        self.layout,
+                        engine,
+                        source,
+                        &mut key,
+                        self.stride,
+                    )?
+                    else {
+                        return Ok(Step::Seek);
+                    };
+                    self.seek = None;
+                    row
+                } else {
+                    let start = if self.count == 0 {
+                        self.position.byte_offset
+                    } else {
+                        self.rows[self.slot(self.count - 1)].info.next
+                    };
+                    self.layout
+                        .line_in(engine, source, start, &mut key, self.stride)?
+                        .ok_or(Error::Bounds)?
+                };
+                let mut highlight = (0, 0);
+                let (start, end) = self.selection;
+                if line.start < end && line.end > start {
+                    // A tab expands to four cells. Map the original byte offsets
+                    // through that expansion only for rows containing a match.
+                    let mut raw = [0; KEY_BYTES + 3];
+                    let bytes = raw
+                        .get_mut(..(line.end - line.start) as usize)
+                        .ok_or(Error::Bounds)?;
+                    source.read_at(line.start, bytes)?;
+                    let mut cursor = engine.cursor(self.layout.px)?;
+                    let content = core::str::from_utf8(bytes).map_err(|_| Error::Io)?;
+                    for (i, ch) in content.char_indices() {
+                        let at = line.start + i as u32;
+                        if at >= end {
+                            break;
+                        }
+                        if at == 0 && ch == '\u{feff}' {
+                            continue;
+                        }
+                        if ch == '\t' {
+                            for _ in 0..4 {
+                                cursor.push(' ')?;
+                            }
+                        } else {
+                            cursor.push(ch)?;
+                        }
+                        highlight.1 = cursor.metrics().advance.round() as i16;
+                        if at < start {
+                            highlight.0 = highlight.1;
+                        }
+                    }
+                }
+                (
+                    line,
+                    text,
+                    self.layout.px,
+                    Runs::default(),
+                    Decoration::default(),
+                    highlight,
+                )
             };
-            self.layout
-                .line_in(engine, source, start, &mut key, self.stride)?
-                .ok_or(Error::Bounds)?
-        };
         if line.height > 512 {
             return Err(Error::InvalidSize);
         }
@@ -485,9 +616,11 @@ impl<'a> LineWindow<'a> {
         };
         let row = &mut self.rows[slot];
         row.info = line;
+        row.highlight = highlight;
+        row.decoration = decoration;
         if let Some(work) = row
             .raster
-            .begin_measured(engine, text, self.layout.px, line.metrics)?
+            .begin_styled(engine, text, px, line.metrics, &runs)?
         {
             self.pending = Some(Pending { work, before, index: slot });
             Ok(Step::Measure)
@@ -545,21 +678,229 @@ impl<'a> LineWindow<'a> {
         self.draw_colored(surface, 0xffff);
     }
 
-    pub fn draw_colored(&self, surface: &mut Surface, color: u16) {
-        let x = Q16::pixels((466 - self.layout.width) / 2);
-        let mut top = if self.scrollable() {
+    fn first_y(&self) -> i32 {
+        if self.scrollable() {
             ANCHOR - self.height(0..self.anchor) - self.position.offset_y.round()
         } else {
             ANCHOR.min(466 - INSET - self.height(0..self.count))
-        };
+        }
+    }
+
+    /// The hit region follows exactly the same line origin as the renderer.
+    /// Returned offsets refer to the document, never to the displayed label.
+    pub fn link_at(&self, x: i32, y: i32) -> Option<(u32, u16)> {
+        if self.markdown.is_none() || !self.ready() {
+            return None;
+        }
+        let mut top = self.first_y();
+        for n in 0..self.count {
+            let row = &self.rows[self.slot(n)];
+            let bottom = top + i32::from(row.info.height);
+            if (top..bottom).contains(&y) {
+                let left =
+                    i32::from((466 - self.layout.width) / 2) + i32::from(row.decoration.indent);
+                return row.raster.link_at(x.saturating_sub(left));
+            }
+            top = bottom;
+        }
+        None
+    }
+
+    pub fn task_at(&self, x: i32, y: i32) -> Option<(u32, u8)> {
+        if self.markdown.is_none() || !self.ready() {
+            return None;
+        }
+        let mut top = self.first_y();
+        for n in 0..self.count {
+            let row = &self.rows[self.slot(n)];
+            let bottom = top + i32::from(row.info.height);
+            let d = row.decoration;
+            if d.task != 0 && top >= 0 && bottom <= 466 && (top..bottom).contains(&y) {
+                let left = i32::from((466 - self.layout.width) / 2);
+                let (right, center) = self.marker_position(row, top + i32::from(row.info.baseline));
+                // Allow the whole row to toggle only when the corner of
+                // the checkbox farthest from the face centre is visible.
+                let dx = (right - TASK_GAP - TASK_SIZE / 2 - 233).abs() + TASK_SIZE / 2;
+                let dy = (center - 233).abs() + TASK_SIZE / 2;
+                if dx * dx + dy * dy <= 233 * 233
+                    && (left..left + i32::from(self.layout.width)).contains(&x)
+                {
+                    return Some((
+                        row.info.start + u32::from(d.task),
+                        if d.marker == Marker::Checked {
+                            b' '
+                        } else {
+                            b'x'
+                        },
+                    ));
+                }
+            }
+            top = bottom;
+        }
+        None
+    }
+
+    /// Apply the confirmed value to any cached copy, including after a retry.
+    pub fn set_task_checked(&mut self, offset: u32, checked: bool) {
+        for row in self.rows.iter_mut() {
+            let d = &mut row.decoration;
+            if d.task != 0 && row.info.start + u32::from(d.task) == offset {
+                d.marker = if checked {
+                    Marker::Checked
+                } else {
+                    Marker::Unchecked
+                };
+            }
+        }
+    }
+
+    pub fn search(&self, query: &str, from: u32, backward: bool) -> Result<crate::Search, Error> {
+        let mut search = crate::Search::new(query, from, backward, self.markdown.is_some())?;
+        if !backward && self.markdown.is_some() {
+            search.start_at(self.index.markdown(from));
+        }
+        Ok(search)
+    }
+
+    pub fn seek_progress(&self) -> u8 {
+        if self.ready() {
+            return 100;
+        }
+        if self.count != 0 {
+            return 99;
+        }
+        let target = self.position.byte_offset;
+        let offset = self
+            .markdown
+            .as_ref()
+            .map(|state| state.progress_offset(target))
+            .or_else(|| self.seek.as_ref().map(Seek::progress_offset))
+            .unwrap_or(target);
+        (u64::from(offset) * 100 / u64::from(target.max(1))).min(99) as u8
+    }
+
+    pub fn set_highlight(&mut self, start: u32, end: u32) {
+        self.selection = (start, end);
+        if end == 0 {
+            self.align_end();
+        }
+    }
+
+    pub fn draw_colored(&self, surface: &mut Surface, color: u16) {
+        self.draw_highlighted(surface, color, 0, 0);
+    }
+
+    pub fn draw_highlighted(&self, surface: &mut Surface, color: u16, start: u32, end: u32) {
+        let x = (466 - self.layout.width) / 2;
+        let mut top = self.first_y();
+        let show = start < end && self.selection == (start, end);
         for n in 0..self.count {
             let row = &self.rows[self.slot(n)];
             let bottom = top + i32::from(row.info.height);
             if bottom > 0 && top < 466 {
-                let baseline = Q16::pixels((top + i32::from(row.info.baseline)) as i16);
-                surface.draw_reading_colored(&row.raster, x, baseline, color);
+                let base = top + i32::from(row.info.baseline);
+                let pen = x + i16::from(row.decoration.indent);
+                let (l, r) = row.highlight;
+                if show && r > l {
+                    let tint = surface.reading_color(0x31c4, (top + bottom) / 2);
+                    surface.fill_rect(
+                        i32::from(pen + l),
+                        top,
+                        (r - l) as u16,
+                        row.info.height as u16,
+                        tint,
+                    );
+                }
+                surface.draw_reading_colored(
+                    &row.raster,
+                    Q16::pixels(pen),
+                    Q16::pixels(base as i16),
+                    color,
+                );
+                if row.decoration != Decoration::default() {
+                    self.draw_marker(surface, row, top, base, color);
+                }
+                // Code and Markdown marks have their own opaque backgrounds.
+                // The selection remains visible on top of either decoration.
+                if show && r > l {
+                    let accent = surface.reading_color(0xd7ce, (top + bottom) / 2);
+                    surface.fill_rect(i32::from(pen + l), bottom - 2, (r - l) as u16, 2, accent);
+                }
             }
             top = bottom;
+        }
+    }
+
+    fn marker_position(&self, row: &Slot, base: i32) -> (i32, i32) {
+        let right = i32::from((466 - self.layout.width) / 2) + i32::from(row.decoration.indent);
+        let center = base - (9 * i32::from(self.layout.px) + 16) / 32;
+        (right, center)
+    }
+
+    fn draw_marker(&self, surface: &mut Surface, row: &Slot, top: i32, base: i32, color: u16) {
+        let Decoration { indent, marker, quotes, .. } = row.decoration;
+        let px = i32::from(self.layout.px);
+        let rel = |v: i32| (v * px + 16) / 32;
+        let left = i32::from((466 - self.layout.width) / 2);
+        let (right, center) = self.marker_position(row, base);
+        let fg = surface.reading_color(color, center);
+        let muted = surface.reading_color(0xb5d8, center);
+        for n in 0..quotes {
+            surface.fill_rect(
+                left + rel(i32::from(n) * 18 + 2),
+                top,
+                rel(4) as u16,
+                row.info.height as u16,
+                muted,
+            );
+        }
+        match marker {
+            Marker::None => (),
+            Marker::Rule => surface.fill_rect(
+                right,
+                center,
+                (self.layout.width - i16::from(indent)).max(0) as u16,
+                2,
+                muted,
+            ),
+            Marker::Bullet => {
+                let r = rel(5);
+                for i in 0..r {
+                    let cut = if i == 0 { r / 2 } else { (r / 2 - i).max(0) };
+                    let x = right - rel(22) + cut;
+                    let width = (2 * (r - cut)) as u16;
+                    surface.fill_rect(x, center - r + i, width, 1, fg);
+                    surface.fill_rect(x, center + r - i - 1, width, 1, fg);
+                }
+            }
+            Marker::Checked | Marker::Unchecked => {
+                let side = TASK_SIZE;
+                let x = right - side - TASK_GAP;
+                let y = center - side / 2;
+                let width = rel(3);
+                let edge = if marker == Marker::Checked {
+                    surface.reading_color(0xd7ce, center)
+                } else {
+                    muted
+                };
+                for delta in [0, side - width] {
+                    surface.fill_rect(x + delta, y, width as u16, side as u16, edge);
+                    surface.fill_rect(x, y + delta, side as u16, width as u16, edge);
+                }
+                if marker == Marker::Checked {
+                    for i in 0..side - width * 2 {
+                        for dx in [i, side - width * 2 - 1 - i] {
+                            surface.fill_rect(
+                                x + width / 2 + dx,
+                                y + width + i,
+                                width as u16,
+                                1,
+                                edge,
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -1,6 +1,8 @@
 use crate::{CachedLine, Error, Q16, scale};
 
+mod decorations;
 mod edges;
+use decorations::{Decorations, Row};
 
 /// Row-major RGB565. A newly acquired framebuffer has unknown contents.
 /// After a clear, rows outside the union of previous writes are uniform.
@@ -12,6 +14,8 @@ pub struct Surface<'a> {
     background: u16,
     dirty_top: u16,
     dirty_bottom: u16,
+    reading_top: u16,
+    reading_bottom: u16,
     fast: &'static TextPalette,
 }
 
@@ -43,6 +47,8 @@ impl<'a> Surface<'a> {
             background: 0,
             dirty_top: 0,
             dirty_bottom: height,
+            reading_top: 0,
+            reading_bottom: height,
             fast,
         })
     }
@@ -90,13 +96,31 @@ impl<'a> Surface<'a> {
 
     /// The baseline and pen origin may lie outside the viewport.
     pub fn draw(&mut self, line: &CachedLine, pen: Q16, baseline: Q16, color: u16) {
-        self.composite(line, pen, baseline, color, None);
+        self.composite(line, pen, baseline, color, None, 256);
     }
 
     /// Paint the entire mask rectangle against a known solid background.
     /// This also overwrites transparent samples, so use only inside a solid fill.
     pub fn draw_on(&mut self, line: &CachedLine, pen: Q16, baseline: Q16, color: u16, bg: u16) {
-        self.composite(line, pen, baseline, color, Some(bg));
+        self.composite(line, pen, baseline, color, Some(bg), 256);
+    }
+
+    /// Center an isolated symbol by its raster box on a solid fill.
+    /// This borrows the glyph mask directly, without composing a one-letter line.
+    pub fn draw_symbol(
+        &mut self,
+        engine: &mut crate::Engine<impl crate::ReadAt>,
+        ch: char,
+        px: u16,
+        center: (i16, i16),
+        color: u16,
+        bg: u16,
+    ) -> Result<(), Error> {
+        let (glyph, mask) = engine.symbol(ch, px)?;
+        let left = i32::from(center.0) - i32::from(glyph.width / 2);
+        let top = i32::from(center.1) - i32::from(glyph.height / 2);
+        self.draw_mask(mask, (left, top), (glyph.width, glyph.height), color, Some(bg), None);
+        Ok(())
     }
 
     fn composite(
@@ -106,16 +130,29 @@ impl<'a> Surface<'a> {
         baseline: Q16,
         color: u16,
         bg: Option<u16>,
+        light: u32,
     ) {
         if line.is_valid() {
             let bounds = line.metrics();
+            let accents = Decorations::new(
+                line,
+                pen.round(),
+                baseline.round(),
+                color,
+                bg.unwrap_or(self.background),
+                light,
+                self.fast,
+            );
             self.draw_mask(
                 line.mask(),
-                pen.round() + i32::from(bounds.left),
-                baseline.round() + i32::from(bounds.top),
+                (
+                    pen.round() + i32::from(bounds.left),
+                    baseline.round() + i32::from(bounds.top),
+                ),
                 (bounds.width, bounds.height),
                 color,
                 bg,
+                accents.as_ref(),
             );
         }
     }
@@ -123,11 +160,11 @@ impl<'a> Surface<'a> {
     fn draw_mask(
         &mut self,
         mask: &[u8],
-        left: i32,
-        top: i32,
+        (left, top): (i32, i32),
         (width, height): (u16, u16),
         color: u16,
         bg: Option<u16>,
+        accents: Option<&Decorations<'_>>,
     ) {
         let right = left + i32::from(width);
         let first = top.max(0);
@@ -161,13 +198,20 @@ impl<'a> Surface<'a> {
             if start < end {
                 let target = &mut self.pixels[row + start as usize..row + end as usize];
                 let index = source + (start - left) as usize;
-                if bg.is_some()
+                let solid = bg.is_some()
                     || y < i32::from(self.dirty_top)
-                    || y >= i32::from(self.dirty_bottom)
-                {
-                    paint_row(target, mask, index, palette, fast);
+                    || y >= i32::from(self.dirty_bottom);
+                let paint = Row {
+                    mask,
+                    index,
+                    solid,
+                    colors: palette,
+                    fast,
+                };
+                if let Some(accents) = accents {
+                    accents.draw_row(paint, target, start, y);
                 } else {
-                    blend_row(target, mask, index, color);
+                    paint.draw(target, 0);
                 }
             }
 
@@ -210,22 +254,40 @@ static INSETS: [u8; 233] = {
     result
 };
 
-/// Compile-time RGB565 expansion of four A2 samples per byte.
+/// Compile-time RGB565 pairs. Two lookups expand a byte of A2 without
+/// storing all 256 permutations of its high and low nibbles.
 pub struct TextPalette {
     colors: [u16; 4],
-    table: [[u16; 4]; 256],
+    pairs: [[u16; 2]; 16],
+    code: u16,
+    marker: u16,
+    link: u16,
 }
 
 impl TextPalette {
     pub const fn new(background: u16, foreground: u16) -> Self {
         let colors = palette(background, foreground);
-        let mut table = [[0; 4]; 256];
-        let mut byte = 0;
-        while byte < table.len() {
-            table[byte] = expand(colors, byte as u8);
-            byte += 1;
+        let mut pairs = [[0; 2]; 16];
+        let mut i = 0;
+        while i < pairs.len() {
+            pairs[i] = [colors[i >> 2], colors[i & 3]];
+            i += 1;
         }
-        Self { colors, table }
+        Self {
+            colors,
+            pairs,
+            code: 0x2966,
+            marker: 0x31c4,
+            link: 0xc5ff,
+        }
+    }
+
+    /// RGB565 backgrounds for inline code and highlights, and link foreground.
+    pub const fn with_accents(mut self, code: u16, marker: u16, link: u16) -> Self {
+        self.code = code;
+        self.marker = marker;
+        self.link = link;
+        self
     }
 }
 
@@ -266,7 +328,9 @@ fn paint_row(
     let bytes = &mask[start..end];
     if let Some(fast) = fast {
         for (dst, &byte) in groups.iter_mut().zip(bytes) {
-            *dst = fast.table[usize::from(byte)];
+            let [a, b] = fast.pairs[usize::from(byte >> 4)];
+            let [c, d] = fast.pairs[usize::from(byte & 15)];
+            *dst = [a, b, c, d];
         }
     } else {
         for (dst, &byte) in groups.iter_mut().zip(bytes) {

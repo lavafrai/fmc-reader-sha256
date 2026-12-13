@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
 use common::{fixture, table};
-use reader_text::{Error, Font, Paged, ReadAt};
+use reader_text::{CachedLine, Engine, Error, Font, GlyphCache, Paged, ReadAt, Runs, Style};
 
 #[test]
 fn all_cmaps_non_bmp_and_sparse_gaps() {
@@ -149,6 +149,53 @@ impl ReadAt for OriginalFont {
             .seek(SeekFrom::Start(offset as u64))
             .map_err(|_| Error::Io)?;
         self.0.read_exact(dst).map_err(|_| Error::Io)
+    }
+}
+
+#[test]
+#[ignore = "set SANS32_FONT to the JX402 1.0.0.73 sans32.font file"]
+fn original_sans32_styled_rows_agree_at_every_size() {
+    let path = std::env::var_os("SANS32_FONT").expect("SANS32_FONT");
+    let mut font = OriginalFont(File::open(path).unwrap());
+    let mut pages = [0; Paged::<OriginalFont>::BYTES];
+    let mut src = Paged::new(&mut font, &mut pages).unwrap();
+    let mut glyphs = [0; 32 * 1024];
+    let mut scratch = [0; 3072];
+    let cache = GlyphCache::new(&mut glyphs, 160).unwrap();
+    let mut engine = Engine::open(1, &mut src, cache, &mut scratch).unwrap();
+    let mut slot = [0; 6656];
+    let mut line = CachedLine::new(&mut slot);
+
+    for px in [20, 24, 28, 32, 36, 40] {
+        for (text, style) in [
+            ("Ёжик, путь", Style::BOLD | Style::ITALIC),
+            ("東京 한글", Style::MARK),
+            ("a = 42", Style::CODE),
+            ("Go дальше", Style::LINK | Style::ITALIC),
+            ("ABC", Style::STRIKE | Style::UNDERLINE),
+        ] {
+            let mut cursor = engine.cursor(px).unwrap();
+            let mut runs = Runs::default();
+            for (i, ch) in text.char_indices() {
+                let before = cursor.metrics().advance;
+                let after = cursor.push_styled(ch, style).unwrap().advance;
+                runs.push(i, i + ch.len_utf8(), style, before, after)
+                    .unwrap();
+            }
+            let metrics = cursor.metrics();
+            let mut job = line
+                .begin_styled(&mut engine, text, px, metrics, &runs)
+                .unwrap()
+                .unwrap();
+            while !job.step(&mut engine, 1).unwrap() {}
+            line = job.into_line();
+            assert_ne!(line.ink().width, 0);
+            assert_eq!(line.metrics(), metrics);
+            assert_eq!(
+                line.bytes_used(),
+                CachedLine::required_bytes(text, metrics).unwrap() + runs.bytes_used()
+            );
+        }
     }
 }
 

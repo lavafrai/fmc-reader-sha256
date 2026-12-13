@@ -373,7 +373,6 @@ dependencies = [
 name = "document-store"
 version = "0.3.0"
 dependencies = [
- "cmf-wp2-app",
  "reader-text",
  "sha2",
 ]
@@ -393,7 +392,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "fmc-reader"
-version = "0.4.5"
+version = "0.5.3"
 dependencies = [
  "cmf-wp2-app",
  "document-store",
@@ -401,6 +400,7 @@ dependencies = [
  "reader-core",
  "reader-layout",
  "reader-text",
+ "watch-keyboard",
 ]
 
 [[package]]
@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "reader-cli"
-version = "0.4.5"
+version = "0.5.3"
 dependencies = [
  "aes",
  "anyhow",
@@ -820,6 +820,7 @@ dependencies = [
  "sha2",
  "tokio",
  "uuid",
+ "windows",
 ]
 
 [[package]]
@@ -1151,6 +1152,10 @@ checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "watch-keyboard"
+version = "0.1.0"
 
 [[package]]
 name = "winapi-util"

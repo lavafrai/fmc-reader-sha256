@@ -110,7 +110,7 @@ fn preflight_errors_preserve_the_old_key_geometry_and_pixels() {
         assert_eq!(CachedLine::required_bytes("AC", bounds), Ok(4));
         assert_eq!(line.prepare_measured(engine, "AC", 16, bounds), Err(Error::NoSpace));
         assert_eq!(line.prepare(engine, "AC", 16), Err(Error::NoSpace));
-        assert_eq!(line.prepare(engine, "A", 17), Err(Error::InvalidSize));
+        assert_eq!(line.prepare(engine, "A", 21), Err(Error::InvalidSize));
         assert_eq!(line.prepare_measured(engine, "C", 0, bounds), Err(Error::InvalidSize));
         #[cfg(not(feature = "missing-glyph-box"))]
         assert_eq!(line.prepare(engine, "B", 16), Err(Error::MissingGlyph));

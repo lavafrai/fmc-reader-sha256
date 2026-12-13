@@ -5,14 +5,24 @@ pub(crate) const FILE_CHUNK: usize = 2022;
 /// A single owner. Only save replaces an entire value atomically.
 /// write must reject short writes. delete is idempotent.
 pub trait Backend {
+    /// Zero means an empty slot. An inaccessible catalogue or leftover
+    /// document files without a catalogue must return an error.
     fn load(&mut self, out: &mut [u8]) -> Result<usize>;
     fn save(&mut self, bytes: &[u8]) -> Result<()>;
     fn read(&mut self, name: &str, skip: u32, out: &mut [u8]) -> Result<usize>;
+    /// Independent length check after a short read. Unknown is never EOF.
+    fn file_len(&mut self, _name: &str) -> Result<usize> {
+        Err(crate::Error::Io)
+    }
     fn write(&mut self, name: &str, bytes: &[u8], append: bool) -> Result<()>;
     fn delete(&mut self, name: &str) -> Result<()>;
 }
 
 impl<B: Backend> Backend for &mut B {
+    fn file_len(&mut self, name: &str) -> Result<usize> {
+        (**self).file_len(name)
+    }
+
     fn load(&mut self, out: &mut [u8]) -> Result<usize> {
         (**self).load(out)
     }
@@ -31,55 +41,6 @@ impl<B: Backend> Backend for &mut B {
 
     fn delete(&mut self, name: &str) -> Result<()> {
         (**self).delete(name)
-    }
-}
-
-#[cfg(target_os = "none")]
-pub struct Sdk(pub &'static cmf_wp2_app::Api);
-
-#[cfg(target_os = "none")]
-mod sdk {
-    use super::*;
-    use crate::Error;
-
-    const _: () = assert!(FILE_CHUNK == cmf_wp2_app::FILE_CHUNK);
-    const _: () = assert!(cmf_wp2_app::FILE_NAME_MAX >= 18);
-
-    fn checked(n: i32) -> Result<usize> {
-        match n {
-            -28 => Err(Error::NoSpace),
-            -2 => Err(Error::Missing),
-            n if n < 0 => Err(Error::Io),
-            n => Ok(n as usize),
-        }
-    }
-
-    impl Backend for Sdk {
-        fn load(&mut self, out: &mut [u8]) -> Result<usize> {
-            checked(self.0.load(out))
-        }
-
-        fn save(&mut self, bytes: &[u8]) -> Result<()> {
-            checked(self.0.save(bytes)).map(|_| ())
-        }
-
-        fn read(&mut self, name: &str, skip: u32, out: &mut [u8]) -> Result<usize> {
-            checked(self.0.file_read(name, skip as usize, out))
-        }
-
-        fn write(&mut self, name: &str, bytes: &[u8], append: bool) -> Result<()> {
-            if checked(self.0.file_write(name, bytes, append))? != bytes.len() {
-                return Err(Error::NoSpace);
-            }
-            Ok(())
-        }
-
-        fn delete(&mut self, name: &str) -> Result<()> {
-            match checked(self.0.file_delete(name)) {
-                Ok(_) | Err(Error::Missing) => Ok(()),
-                Err(e) => Err(e),
-            }
-        }
     }
 }
 
@@ -104,10 +65,17 @@ pub mod memory {
 
     impl Backend for Ram {
         fn load(&mut self, out: &mut [u8]) -> Result<usize> {
+            if self.root.is_empty() && !self.files.is_empty() {
+                return Err(Error::Corrupt);
+            }
             out.get_mut(..self.root.len())
                 .ok_or(Error::Corrupt)?
                 .copy_from_slice(&self.root);
             Ok(self.root.len())
+        }
+
+        fn file_len(&mut self, name: &str) -> Result<usize> {
+            self.files.get(name).map(Vec::len).ok_or(Error::Missing)
         }
 
         fn save(&mut self, bytes: &[u8]) -> Result<()> {

@@ -8,13 +8,23 @@ use crate::Error;
 pub(crate) const MAX_ALPHA: u8 = 3;
 const PIXELS_PER_BYTE: usize = 4;
 
-/// Keep the last, partially covered pixel. Invalid scale factors give zero.
-pub fn dimension(length: u16, px: u16, native: u16) -> u16 {
-    if native == 0 || px > native {
-        return 0;
-    }
+/// Modest enlargement is useful for headings on a single bitmap face.
+pub(crate) fn valid_size(px: u16, native: u16) -> bool {
+    px != 0 && px <= native.saturating_add(native / 4)
+}
 
-    (u32::from(length) * u32::from(px)).div_ceil(u32::from(native)) as u16
+/// Keep the last, partially covered pixel. Return zero for invalid or
+/// unrepresentable scale factors.
+pub fn dimension(length: u16, px: u16, native: u16) -> u16 {
+    checked_dimension(length, px, native).unwrap_or(0)
+}
+
+pub(crate) fn checked_dimension(length: u16, px: u16, native: u16) -> Result<u16, Error> {
+    if !valid_size(px, native) {
+        return Err(Error::InvalidSize);
+    }
+    let result = (u32::from(length) * u32::from(px)).div_ceil(u32::from(native));
+    u16::try_from(result).map_err(|_| Error::Bounds)
 }
 
 /// Rows share bytes at their boundaries.
@@ -84,7 +94,7 @@ pub fn scale(
     native: u16,
     dst: &mut [u8],
 ) -> Result<(), Error> {
-    if px == 0 || px > native {
+    if !valid_size(px, native) {
         return Err(Error::InvalidSize);
     }
 
@@ -96,8 +106,8 @@ pub fn scale(
         return Err(Error::InvalidFont);
     }
 
-    let output_width = dimension(width, px, native);
-    let output_height = dimension(height, px, native);
+    let output_width = checked_dimension(width, px, native)?;
+    let output_height = checked_dimension(height, px, native)?;
     let output = dst
         .get_mut(..bytes(output_width, output_height))
         .ok_or(Error::NoSpace)?;

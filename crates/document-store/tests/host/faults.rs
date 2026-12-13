@@ -22,6 +22,10 @@ impl Backend for Volume {
         self.ram.read(name, skip, dst)
     }
 
+    fn file_len(&mut self, name: &str) -> Result<usize> {
+        self.ram.file_len(name)
+    }
+
     fn write(&mut self, name: &str, bytes: &[u8], append: bool) -> Result<()> {
         let free = self.capacity - self.ram.bytes();
         self.ram
@@ -34,6 +38,33 @@ impl Backend for Volume {
 
     fn delete(&mut self, name: &str) -> Result<()> {
         self.ram.delete(name)
+    }
+}
+
+#[test]
+fn cold_start_does_not_reuse_ids_after_the_first_document_is_gone() {
+    let mut memory = [0; STORE_BYTES];
+    let mut store = Store::open(Ram::default(), &mut memory).unwrap();
+    put(&mut store, 0, 0, b"one").unwrap();
+    put(&mut store, 0, 0, b"two").unwrap();
+    store.delete(1, 1).unwrap();
+    let mut ram = store.into_backend();
+    let previous = ram.files.clone();
+    ram.root.clear();
+    assert!(matches!(Store::open(&mut ram, &mut memory), Err(Error::Corrupt)));
+    assert_eq!(ram.files, previous);
+
+    // Older, unmarked FMR3 libraries may still have the original block
+    // or an empty first document whose title changed banks after renaming.
+    for name in [
+        "t00000001000000000",
+        "t00000001100000000",
+        Name::data(1).as_str(),
+    ] {
+        let mut old = Ram::default();
+        old.write(name, b"old", false).unwrap();
+        assert!(matches!(Store::open(&mut old, &mut memory), Err(Error::Corrupt)));
+        assert_eq!(old.files[name], b"old");
     }
 }
 
@@ -51,6 +82,87 @@ fn losing_the_catalogue_on_save_cannot_restart_numbering() {
     store.backend.capacity = 32 * 1024;
     assert_eq!(store.begin(0, 0, "new", 1, digest(b"x")), Err(Error::Io));
     assert_eq!(store.backend.ram.files[Name::data(1).as_str()], b"still here");
+}
+
+#[test]
+fn failed_overlay_does_not_consume_space_needed_for_the_next_root_save() {
+    let mut memory = [0; STORE_BYTES];
+    let volume = Volume {
+        ram: Ram::default(),
+        capacity: 64 * 1024,
+    };
+    let mut store = Store::open(volume, &mut memory).unwrap();
+    let id = put(&mut store, 0, 0, b"[ ]").unwrap().0.id;
+    store.backend.capacity = store.backend.ram.bytes() + ROOT_LEN;
+    assert_eq!(store.patch_task(id, 1, b'x'), Err(Error::NoSpace));
+    assert_eq!(get(&mut store, id), b"[ ]");
+    store.delete(id, 1).unwrap();
+    assert!(store.backend.ram.files.is_empty());
+}
+
+#[test]
+fn failed_readback_releases_the_unpublished_bank() {
+    let mut memory = [0; STORE_BYTES];
+    let mut store = Store::open(Ram::default(), &mut memory).unwrap();
+    let id = put(&mut store, 0, 0, b"[ ]").unwrap().0.id;
+    let original = store.into_backend();
+    let io = Inject {
+        ram: original.clone(),
+        step: 0,
+        fail_at: usize::MAX,
+        fault: Fault::OverlayPrefix(1),
+    };
+    let mut store = Store::open(io, &mut memory).unwrap();
+    assert_eq!(store.patch_task(id, 1, b'x'), Err(Error::Corrupt));
+    assert_eq!(store.backend.ram.files, original.files);
+    assert_eq!(get(&mut store, id), b"[ ]");
+}
+
+#[test]
+fn interrupted_overlay_only_reclaims_the_inactive_bank_when_space_is_tight() {
+    let mut memory = [0; STORE_BYTES];
+    let mut store = Store::open(Ram::default(), &mut memory).unwrap();
+    let id = put(&mut store, 0, 0, b"[ ]").unwrap().0.id;
+    store.patch_task(id, 1, b'x').unwrap();
+    let mut ram = store.into_backend();
+    let capacity = ram.bytes() + ROOT_LEN;
+    // Power cut before the root switch. Bank A still owns the live edit.
+    ram.write(Name::overlay(id, 0x20).as_str(), b"partial", false)
+        .unwrap();
+    let mut store = Store::open(Volume { ram, capacity }, &mut memory).unwrap();
+    assert_eq!(store.set_markdown(id, true), Err(Error::NoSpace));
+    assert_eq!(store.backend.ram.bytes() + ROOT_LEN, capacity);
+    assert_eq!(get(&mut store, id), b"[x]");
+    store.set_markdown(id, true).unwrap();
+    store.delete(id, 1).unwrap();
+    assert!(store.backend.ram.files.is_empty());
+}
+
+#[test]
+fn late_save_error_protects_the_newly_published_overlay() {
+    let mut memory = [0; STORE_BYTES];
+    let mut store = Store::open(Ram::default(), &mut memory).unwrap();
+    let id = put(&mut store, 0, 0, b"[ ][ ]").unwrap().0.id;
+    store.patch_task(id, 1, b'x').unwrap();
+    let io = Inject {
+        ram: store.into_backend(),
+        step: 0,
+        fail_at: usize::MAX,
+        fault: Fault::LateSave,
+    };
+    let mut store = Store::open(io, &mut memory).unwrap();
+    store.patch_task(id, 4, b'x').unwrap();
+    let mut store = Store::open(store.into_backend().ram, &mut memory).unwrap();
+    assert_eq!(get(&mut store, id), b"[x][x]");
+    assert_eq!(
+        store
+            .backend
+            .files
+            .keys()
+            .filter(|n| n.starts_with('o'))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -76,8 +188,14 @@ fn full_volume_can_abort_and_recover_without_overwriting_active_files() {
 #[derive(Clone, Copy)]
 enum Fault {
     PowerCut,
+    LateSave,
     NoSpace,
     ReadError,
+    EmptyLoad,
+    OverlayPrefix(usize),
+    ManifestPrefix(usize),
+    FullDirectory,
+    LastDirectoryEntry,
 }
 
 struct Inject {
@@ -100,12 +218,22 @@ impl Inject {
 impl Backend for Inject {
     fn load(&mut self, out: &mut [u8]) -> Result<usize> {
         if self.next()? {
+            if matches!(self.fault, Fault::EmptyLoad) {
+                return Ok(0);
+            }
             return Err(Error::Io);
         }
         self.ram.load(out)
     }
 
     fn save(&mut self, bytes: &[u8]) -> Result<()> {
+        if matches!(self.fault, Fault::LateSave) {
+            self.ram.save(bytes)?;
+            return Err(Error::Io);
+        }
+        if matches!(self.fault, Fault::LastDirectoryEntry) && self.ram.files.contains_key(MARKER) {
+            return Err(Error::NoSpace);
+        }
         if self.next()? {
             if matches!(self.fault, Fault::PowerCut) {
                 self.ram.save(bytes)?;
@@ -118,12 +246,28 @@ impl Backend for Inject {
 
     fn read(&mut self, name: &str, skip: u32, dst: &mut [u8]) -> Result<usize> {
         if self.next()? {
+            if let Fault::ManifestPrefix(n) = self.fault {
+                assert!(name.starts_with('m'));
+                return self.ram.read(name, skip, &mut dst[..n]);
+            }
             return Err(Error::Io);
+        }
+        if let Fault::OverlayPrefix(n) = self.fault
+            && name.starts_with('o')
+        {
+            return self.ram.read(name, skip, &mut dst[..n]);
         }
         self.ram.read(name, skip, dst)
     }
 
+    fn file_len(&mut self, name: &str) -> Result<usize> {
+        self.ram.file_len(name)
+    }
+
     fn write(&mut self, name: &str, bytes: &[u8], append: bool) -> Result<()> {
+        if name == MARKER && matches!(self.fault, Fault::FullDirectory) {
+            return Err(Error::NoSpace);
+        }
         if self.next()? {
             self.ram.write(name, &bytes[..bytes.len() / 2], append)?;
             return Err(Error::NoSpace);
@@ -140,6 +284,193 @@ impl Backend for Inject {
         }
         self.ram.delete(name)
     }
+}
+
+fn unmarked(mut ram: Ram) -> Ram {
+    ram.files.remove(MARKER);
+    ram.root[HAS_MARKER] = 0;
+    let check = digest(&ram.root[..CHECK]);
+    ram.root[CHECK..].copy_from_slice(&check);
+    ram
+}
+
+#[test]
+fn legacy_migration_leaves_the_last_root_save_available_for_deletion() {
+    let mut memory = [0; STORE_BYTES];
+    let mut store = Store::open(Ram::default(), &mut memory).unwrap();
+    put(&mut store, 0, 0, b"one").unwrap();
+    let ram = unmarked(store.into_backend());
+    let mut volume = Volume {
+        capacity: ram.bytes() + ROOT_LEN - 1,
+        ram,
+    };
+    let mut store = Store::open(&mut volume, &mut memory).unwrap();
+    let progress = Progress {
+        byte_offset: 1,
+        ..Progress::default()
+    };
+    assert_eq!(store.save_progress(1, &progress), Err(Error::NoSpace));
+    volume.capacity += 1;
+    let mut store = Store::open(&mut volume, &mut memory).unwrap();
+    store.save_progress(1, &progress).unwrap();
+    assert!(store.backend.ram.files[MARKER].is_empty());
+    store.delete(1, 1).unwrap();
+    assert!(volume.ram.files.is_empty());
+}
+
+#[test]
+fn retry_can_use_the_last_directory_entry_for_the_catalogue() {
+    let mut memory = [0; STORE_BYTES];
+    let mut store = Store::open(Ram::default(), &mut memory).unwrap();
+    put(&mut store, 0, 0, b"one").unwrap();
+    let mut io = Inject {
+        ram: unmarked(store.into_backend()),
+        step: 0,
+        fail_at: usize::MAX,
+        fault: Fault::LastDirectoryEntry,
+    };
+    let mut store = Store::open(&mut io, &mut memory).unwrap();
+    let progress = Progress {
+        byte_offset: 1,
+        ..Progress::default()
+    };
+    assert_eq!(store.save_progress(1, &progress), Err(Error::NoSpace));
+    assert!(!store.backend.ram.files.contains_key(MARKER));
+    store.save_progress(1, &progress).unwrap();
+    assert_eq!(store.progress(1), Ok(progress));
+    let mut store = Store::open(&mut io, &mut memory).unwrap();
+    store.delete(1, 1).unwrap();
+    assert!(io.ram.files.is_empty());
+}
+
+#[test]
+fn a_full_directory_defers_migration_without_blocking_cleanup() {
+    let mut memory = [0; STORE_BYTES];
+    let mut store = Store::open(Ram::default(), &mut memory).unwrap();
+    put(&mut store, 0, 0, b"one").unwrap();
+    put(&mut store, 0, 0, b"two").unwrap();
+    let mut io = Inject {
+        ram: unmarked(store.into_backend()),
+        step: 0,
+        fail_at: usize::MAX,
+        fault: Fault::FullDirectory,
+    };
+    let mut store = Store::open(&mut io, &mut memory).unwrap();
+    store.delete(1, 1).unwrap();
+    assert!(!io.ram.files.contains_key(MARKER));
+    assert_eq!(io.ram.root[HAS_MARKER], 0);
+    let mut store = Store::open(&mut io.ram, &mut memory).unwrap();
+    assert_eq!(get(&mut store, 2), b"two");
+    store.set_markdown(2, true).unwrap();
+    assert!(io.ram.files[MARKER].is_empty());
+    io.ram.root.clear();
+    assert!(matches!(Store::open(&mut io.ram, &mut memory), Err(Error::Corrupt)));
+}
+
+#[test]
+fn transient_empty_load_never_replaces_a_legacy_catalogue() {
+    let mut memory = [0; STORE_BYTES];
+    let mut store = Store::open(Ram::default(), &mut memory).unwrap();
+    put(&mut store, 0, 0, b"one").unwrap();
+    put(&mut store, 0, 0, b"two").unwrap();
+    store.delete(1, 1).unwrap();
+    let ram = unmarked(store.into_backend());
+
+    let mut io = Inject {
+        ram: ram.clone(),
+        step: 0,
+        fail_at: 1,
+        fault: Fault::EmptyLoad,
+    };
+    assert!(matches!(Store::open(&mut io, &mut memory), Err(Error::Corrupt)));
+    assert_eq!(io.ram.root, ram.root);
+    assert_eq!(io.ram.files, ram.files);
+
+    let mut unavailable = ram.clone();
+    unavailable.root.clear();
+    assert!(matches!(Store::open(unavailable, &mut memory), Err(Error::Corrupt)));
+
+    // The old library becomes visible only after startup, before the first transfer.
+    let mut store = Store::open(Ram::default(), &mut memory).unwrap();
+    store.backend = ram.clone();
+    assert_eq!(put(&mut store, 0, 0, b"three"), Err(Error::Conflict));
+    assert_eq!(store.backend.root, ram.root);
+    assert_eq!(store.backend.files, ram.files);
+    assert_eq!(get(&mut store, 2), b"two");
+
+    let mut store = Store::open(io.ram, &mut memory).unwrap();
+    assert_eq!(get(&mut store, 2), b"two");
+    store.set_markdown(2, true).unwrap();
+    assert!(store.backend.files.contains_key(MARKER));
+    store.delete(2, 1).unwrap();
+    assert!(store.backend.files.is_empty());
+}
+
+#[test]
+fn unreadable_storage_never_counts_as_an_empty_library() {
+    let mut memory = [0; STORE_BYTES];
+    let mut io = Inject {
+        ram: Ram::default(),
+        step: 0,
+        fail_at: 2,
+        fault: Fault::ReadError,
+    };
+    assert!(matches!(Store::open(&mut io, &mut memory), Err(Error::Io)));
+    assert_eq!(io.ram.bytes(), 0);
+}
+
+#[test]
+fn repeated_short_reads_never_authorize_discarding_healthy_edits() {
+    let mut memory = [0; STORE_BYTES];
+    let mut store = Store::open(Ram::default(), &mut memory).unwrap();
+    let doc = put(&mut store, 0, 0, &[b' '; MAX_PATCHES]).unwrap().0;
+    for i in 0..MAX_PATCHES {
+        store.patch_task(doc.id, i as u32, b'x').unwrap();
+    }
+    let original = store.into_backend();
+    let mut io = Inject {
+        ram: original.clone(),
+        step: 0,
+        fail_at: usize::MAX,
+        fault: Fault::OverlayPrefix(0),
+    };
+    let mut store = Store::open(&mut io, &mut memory).unwrap();
+    for n in 0..backend::FILE_CHUNK {
+        store.backend.fault = Fault::OverlayPrefix(n);
+        assert_eq!(store.snapshot(doc.id), Err(Error::Corrupt), "prefix {n}");
+        assert_eq!(
+            store.discard_damaged_overlay(doc.id, doc.hash),
+            Err(Error::Io),
+            "prefix {n}"
+        );
+    }
+    let mut base = [0; MAX_PATCHES];
+    store.read_base_at(doc.id, 0, &mut base).unwrap();
+    assert_eq!(base, [b' '; MAX_PATCHES]);
+    assert_eq!(io.ram.root, original.root);
+    assert_eq!(io.ram.files, original.files);
+    let mut store = Store::open(io.ram, &mut memory).unwrap();
+    assert_eq!(get(&mut store, doc.id), [b'x'; MAX_PATCHES]);
+}
+
+#[test]
+fn temporary_read_error_cannot_authorize_discarding_healthy_edits() {
+    let mut memory = [0; STORE_BYTES];
+    let mut store = Store::open(Ram::default(), &mut memory).unwrap();
+    let doc = put(&mut store, 0, 0, b"[ ]").unwrap().0;
+    store.patch_task(doc.id, 1, b'x').unwrap();
+    let mut io = Inject {
+        ram: store.into_backend(),
+        step: 0,
+        fail_at: 2,
+        fault: Fault::ReadError,
+    };
+    let mut store = Store::open(&mut io, &mut memory).unwrap();
+    assert_eq!(store.snapshot(doc.id), Err(Error::Io));
+    assert_eq!(store.discard_damaged_overlay(doc.id, doc.hash), Err(Error::Conflict));
+    store.backend.fail_at = store.backend.step + 1;
+    assert_eq!(store.discard_damaged_overlay(doc.id, doc.hash), Err(Error::Io));
+    assert_eq!(get(&mut store, doc.id), b"[x]");
 }
 
 fn exhaust_cuts(
@@ -178,6 +509,134 @@ fn exhaust_cuts(
 }
 
 #[test]
+fn opening_cancelling_and_collecting_large_stages_have_bounded_io() {
+    let mut memory = [0; FAST_STORE_BYTES];
+    let mut store = Store::open(Ram::default(), &mut memory).unwrap();
+    let source = sample(512 * 1024);
+    for _ in 0..5 {
+        put(&mut store, 0, 0, &source).unwrap();
+    }
+    let mut upload = sample(2 * 1024 * 1024);
+    upload[0] = b'x';
+    let request = super::snapshots::write_request(32, Snapshot::default(), &upload);
+    store.begin_write(request).unwrap();
+    assert!(store.resume_step().unwrap());
+    feed(&mut store, &upload).unwrap();
+    let io = Inject {
+        ram: store.into_backend(),
+        step: 0,
+        fail_at: usize::MAX,
+        fault: Fault::ReadError,
+    };
+    let mut store = Store::open(io, &mut memory).unwrap();
+    assert_eq!(store.backend.step, 1);
+    let other = super::snapshots::write_request(33, Snapshot::default(), b"different");
+    assert_eq!(store.begin_write(other), Err(Error::Busy));
+    assert_eq!(store.backend.step, 1);
+    store.abort_deferred().unwrap();
+    store.abort_deferred().unwrap();
+    assert_eq!(store.backend.step, 2);
+    assert_eq!(store.tx_status(32), Ok(TxStatus::Unknown));
+    loop {
+        let before = store.backend.step;
+        let done = store.gc_step().unwrap();
+        assert!(store.backend.step - before <= 5);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(get(&mut store, 1), source);
+    assert_eq!(store.len(), 5);
+    store.begin_write(other).unwrap();
+    store.abort().unwrap();
+    while !store.is_empty() {
+        let doc = store.at(0).unwrap();
+        store.delete(doc.id, doc.version).unwrap();
+    }
+    assert!(store.backend.ram.files.is_empty());
+}
+
+#[test]
+fn editing_replacing_and_reverting_a_patch_are_atomic_at_every_io_boundary() {
+    let mut memory = [0; STORE_BYTES];
+    let mut seed = Ram::default();
+    let mut store = Store::open(&mut seed, &mut memory).unwrap();
+    let id = put(&mut store, 0, 0, b"[ ]").unwrap().0.id;
+    for (before, after) in [(b' ', b'x'), (b'x', b'X'), (b'X', b' ')] {
+        exhaust_cuts(
+            &seed,
+            |store| store.patch_byte(id, 1, after),
+            |store| {
+                let effective = get(store, id);
+                assert!(effective[1] == before || effective[1] == after);
+                assert_eq!(store.overlay(id).unwrap().is_empty(), effective[1] == b' ');
+            },
+        );
+        Store::open(&mut seed, &mut memory)
+            .unwrap()
+            .patch_byte(id, 1, after)
+            .unwrap();
+    }
+}
+
+#[test]
+fn receipt_overlay_and_base_are_published_in_the_same_save() {
+    let mut memory = [0; STORE_BYTES];
+    let mut seed = Ram::default();
+    let mut store = Store::open(&mut seed, &mut memory).unwrap();
+    let id = put(&mut store, 0, 0, b"[ ]").unwrap().0.id;
+    store.patch_task(id, 1, b'x').unwrap();
+    let expected = store.snapshot(id).unwrap();
+    let request = WriteRequest {
+        policy: OverlayPolicy::Materialize,
+        ..super::snapshots::write_request(27, expected, b"[x]")
+    };
+    exhaust_cuts(
+        &seed,
+        |store| {
+            store.begin_write(request)?;
+            store.resume_step()?;
+            feed(store, b"[x]")?;
+            store.commit()?;
+            while !store.gc_step()? {}
+            Ok(())
+        },
+        |store| {
+            let snapshot = store.snapshot(id).unwrap();
+            if store.tx_status(27).unwrap() == TxStatus::Committed(id) {
+                assert_eq!(snapshot.base_hash, digest(b"[x]"));
+                assert_eq!(snapshot.overlay_hash, None);
+            } else {
+                assert_eq!(snapshot, expected);
+            }
+            assert_eq!(get(store, id), b"[x]");
+        },
+    );
+}
+
+#[test]
+fn markdown_and_content_publish_together_across_power_cuts() {
+    let mut memory = [0; STORE_BYTES];
+    let mut seed = Ram::default();
+    let mut store = Store::open(&mut seed, &mut memory).unwrap();
+    let id = put(&mut store, 0, 0, b"before").unwrap().0.id;
+    let data = b"# after";
+    exhaust_cuts(
+        &seed,
+        |s| {
+            s.begin(id, 1, "book", data.len() as u32, digest(data))?;
+            feed(s, data)?;
+            s.commit_with_markdown(Some(true))?;
+            Ok(())
+        },
+        |s| match s.markdown(id).unwrap() {
+            true => assert_eq!(get(s, id), data),
+            false => assert_eq!(get(s, id), b"before"),
+        },
+    );
+}
+
+#[test]
 fn reading_state_is_atomic_and_unchanged_metadata_does_not_touch_the_backend() {
     let mut memory = [0; STORE_BYTES];
     let mut seed = Ram::default();
@@ -211,6 +670,7 @@ fn reading_state_is_atomic_and_unchanged_metadata_does_not_touch_the_backend() {
         .save_reading(id, &position, ReadingState::Finished)
         .unwrap();
     for _ in 0..10 {
+        store.set_markdown(id, false).unwrap();
         assert_eq!(store.crc32(id), Ok(Some(0xcbf4_3926)));
         assert_eq!(store.reading_state(id), Ok(ReadingState::Finished));
         store
@@ -335,6 +795,30 @@ fn corrupted_index_data_and_title_fail_closed() {
 }
 
 #[test]
+fn short_manifest_read_keeps_the_reclamation_journal_across_restart() {
+    let mut memory = [0; STORE_BYTES];
+    let mut store = Store::open(Ram::default(), &mut memory).unwrap();
+    let doc = put(&mut store, 0, 0, b"private").unwrap().0;
+    store.delete_deferred(doc.id, 1).unwrap();
+    let seed = store.into_backend();
+    for n in [0, 1, ENTRY + 31] {
+        let io = Inject {
+            ram: seed.clone(),
+            step: 0,
+            fail_at: 2,
+            fault: Fault::ManifestPrefix(n),
+        };
+        let mut store = Store::open(io, &mut memory).unwrap();
+        assert_eq!(store.gc_step(), Err(Error::Io));
+        assert_eq!(store.backend.ram.root, seed.root);
+        assert_eq!(store.backend.ram.files, seed.files);
+        let mut store = Store::open(store.into_backend().ram, &mut memory).unwrap();
+        assert_eq!(store.gc(), Ok(1));
+        assert!(store.backend.files.is_empty());
+    }
+}
+
+#[test]
 fn damaged_manifest_preserves_possible_shared_blocks_and_does_not_stall_cleanup() {
     let mut memory = [0; STORE_BYTES];
     let mut store = Store::open(Ram::default(), &mut memory).unwrap();
@@ -343,12 +827,15 @@ fn damaged_manifest_preserves_possible_shared_blocks_and_does_not_stall_cleanup(
     let page = store.header(a.id).unwrap().page(0);
     let seed = store.into_backend();
 
-    for missing in [false, true] {
+    // Missing file, truncated file and a complete file with a bad checksum.
+    for size in [None, Some(1), Some(ENTRY + 32)] {
         let mut ram = seed.clone();
-        if missing {
-            ram.files.remove(page.as_str());
+        if let Some(size) = size {
+            let bytes = ram.files.get_mut(page.as_str()).unwrap();
+            bytes.truncate(size);
+            bytes[0] ^= 1;
         } else {
-            ram.files.get_mut(page.as_str()).unwrap()[0] ^= 1;
+            ram.files.remove(page.as_str());
         }
         let io = Inject {
             ram,

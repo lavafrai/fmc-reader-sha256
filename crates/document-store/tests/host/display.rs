@@ -69,6 +69,7 @@ fn legacy_records_keep_position_marks_and_original_files_without_migration() {
     let old = ram.clone();
     let mut store = Store::open(&mut ram, &mut memory).unwrap();
     assert_eq!(store.crc32(book.id), Ok(None));
+    assert_eq!(store.markdown(book.id), Ok(false));
     assert_eq!(store.reading_state(book.id), Ok(Reading));
     assert_eq!(store.reading_state(other.id), Ok(New));
     assert_eq!(store.progress(book.id), Ok(position));
@@ -93,6 +94,46 @@ fn legacy_records_keep_position_marks_and_original_files_without_migration() {
     assert_eq!(store.crc32(book.id), Ok(Some(0x9271_ee57)));
     assert_eq!(store.reading_state(book.id), Ok(Finished));
     assert_eq!(store.progress(book.id), Ok(position));
+}
+
+#[test]
+fn markdown_switch_keeps_source_anchors_and_survives_compaction_and_replacement() {
+    let mut memory = [0; STORE_BYTES];
+    let mut ram = Ram::default();
+    let mut store = Store::open(&mut ram, &mut memory).unwrap();
+    let first = put(&mut store, 0, 0, b"other").unwrap().0;
+    let book = put(&mut store, 0, 0, b"# Title\nParagraph").unwrap().0;
+    let checksum = store.crc32(book.id).unwrap();
+    let mut position = Progress {
+        byte_offset: 11,
+        restart: 8,
+        offset_y: 1 << 16,
+        px: 24,
+        count: 1,
+        ..Progress::default()
+    };
+    position.bookmarks[0] = 9;
+    store.save_reading(book.id, &position, Finished).unwrap();
+    assert_eq!(store.markdown(book.id), Ok(false));
+    store.set_markdown(book.id, true).unwrap();
+    assert_eq!(store.meta(book.id), Ok(book));
+    assert_eq!(store.crc32(book.id), Ok(checksum));
+    assert_eq!(store.reading_state(book.id), Ok(Finished));
+    position.restart = 0;
+    position.offset_y = 0;
+    assert_eq!(store.progress(book.id), Ok(position));
+    store.delete(first.id, 1).unwrap();
+    store.rename(book.id, 1, "new title").unwrap();
+
+    let mut store = Store::open(&mut ram, &mut memory).unwrap();
+    assert_eq!(store.markdown(book.id), Ok(true));
+    assert_eq!(store.progress(book.id), Ok(position));
+    put(&mut store, book.id, 2, b"changed").unwrap();
+    assert_eq!(store.markdown(book.id), Ok(true));
+    store.delete(book.id, 3).unwrap();
+    assert_eq!(store.markdown(book.id), Err(Error::Missing));
+    let next = put(&mut store, 0, 0, b"plain").unwrap().0;
+    assert_eq!(store.markdown(next.id), Ok(false));
 }
 
 #[test]

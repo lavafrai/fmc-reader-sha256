@@ -71,6 +71,15 @@ pub struct Seek {
 }
 
 impl Seek {
+    pub fn offset(&self) -> u32 {
+        self.start
+    }
+
+    /// Byte-equivalent progress across the backward scan and forward replay.
+    pub fn progress_offset(&self) -> u32 {
+        self.start + (self.target - self.scan.max(self.start)) / 2
+    }
+
     /// At most one bounded backwards read or one forward line per step.
     pub fn step(
         &mut self,
@@ -130,5 +139,40 @@ impl Seek {
         index.remember(line.start);
         self.start = line.next;
         Ok(None)
+    }
+}
+
+impl Index<'_> {
+    /// In Markdown mode use the same arena for four-word parser checkpoints.
+    /// The plain-text index is discarded whenever the caller changes mode.
+    pub fn remember_markdown(&mut self, state: &crate::Markdown) {
+        let Some(record) = state.checkpoint() else {
+            return;
+        };
+        if state.offset == 0 {
+            return;
+        }
+        let n = self.recent.len() / 4;
+        if n > 0 {
+            let i = (self.write % n) * 4;
+            self.recent[i..i + 4].copy_from_slice(&record);
+            self.write = (self.write + 1) % n;
+        }
+        let i = (state.offset / self.stride / 4) as usize * 4;
+        if let Some(slot) = self.sparse.get_mut(i..i + 4)
+            && (slot[0] == 0 || slot[0] > state.offset)
+        {
+            slot.copy_from_slice(&record)
+        }
+    }
+
+    pub fn markdown(&self, target: u32) -> crate::Markdown {
+        self.recent
+            .chunks_exact(4)
+            .chain(self.sparse.chunks_exact(4))
+            .filter(|r| r[0] != 0 && r[0] <= target)
+            .max_by_key(|r| r[0])
+            .map(crate::Markdown::restore)
+            .unwrap_or_default()
     }
 }

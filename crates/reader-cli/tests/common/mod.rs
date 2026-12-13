@@ -4,44 +4,67 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use document_store::{Ram, Store};
+use document_store::{Backend, Ram, Store};
 use document_sync::{Server, op};
 use reader_cli::transport::Transport;
 
 /// A process-local channel crossing the exact packet boundary used by the watch.
-pub struct Virtual<'a, 'b> {
-    pub store: Store<'a, Ram>,
+pub struct Virtual<'a, 'b, B = Ram> {
+    pub store: Store<'a, B>,
     pub server: Server<'b>,
     pub incoming: VecDeque<Vec<u8>>,
     pub interrupt: Option<(u8, usize)>,
     pub drop_replies: VecDeque<u8>,
     pub disorder: bool,
     pub corrupt_read: bool,
+    pub edit_on_read: Option<(u32, u32, u8)>,
+    pub edit_on_meta: Option<PathBuf>,
     pub drop_fragment: bool,
+    history: Vec<u8>,
     now_ms: u32,
 }
 
-impl<'a, 'b> Virtual<'a, 'b> {
-    pub fn open(ram: Ram, data: &'a mut [u8], work: &'b mut [u8]) -> Self {
+impl<'a, 'b, B: Backend> Virtual<'a, 'b, B> {
+    pub fn open(backend: B, data: &'a mut [u8], work: &'b mut [u8]) -> Self {
         Self {
-            store: Store::open(ram, data).unwrap(),
+            store: Store::open(backend, data).unwrap(),
             server: Server::new(work).unwrap(),
             incoming: VecDeque::new(),
             interrupt: None,
             drop_replies: VecDeque::new(),
             disorder: false,
             corrupt_read: false,
+            edit_on_read: None,
+            edit_on_meta: None,
             drop_fragment: false,
+            history: vec![0; document_sync::HISTORY],
             now_ms: 0,
         }
     }
 
     pub fn message(&mut self, bytes: &[u8]) {
-        self.server.receive(&mut self.store, bytes, self.now_ms);
+        self.server
+            .receive_with_history(&mut self.store, bytes, self.now_ms, &mut self.history);
         if self.server.pending().is_some() {
             self.server.sent();
             self.server.approve(true);
-            self.server.receive(&mut self.store, bytes, self.now_ms);
+            self.server.receive_with_history(
+                &mut self.store,
+                bytes,
+                self.now_ms,
+                &mut self.history,
+            );
+        }
+        if bytes[2] == op::READ
+            && let Some((id, at, value)) = self.edit_on_read.take()
+        {
+            self.store.patch_task(id, at, value).unwrap();
+        }
+        if bytes[2] == op::META
+            && let Some(part) = self.edit_on_meta.take()
+        {
+            assert_eq!(fs::read(&part).unwrap(), b"verified");
+            fs::write(part, b"modified").unwrap();
         }
         let lose = self.drop_replies.front() == Some(&bytes[2]);
         if lose {
@@ -65,9 +88,12 @@ impl<'a, 'b> Virtual<'a, 'b> {
     }
 }
 
-impl Transport for Virtual<'_, '_> {
+impl<B: Backend> Transport for Virtual<'_, '_, B> {
     fn send(&mut self, messages: &[Vec<u8>]) -> Result<()> {
-        let operation = messages[0][2];
+        let operation = match messages[0][2] {
+            op::WRITE_LZ4 => op::WRITE,
+            other => other,
+        };
         if let Some((op, left)) = &mut self.interrupt
             && operation == *op
         {

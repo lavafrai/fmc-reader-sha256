@@ -2,6 +2,8 @@
 
 #[cfg(any(test, target_os = "none"))]
 mod boost;
+#[cfg(any(test, target_os = "none"))]
+mod catalogue;
 #[cfg(target_os = "none")]
 mod firmware;
 #[cfg(target_os = "none")]

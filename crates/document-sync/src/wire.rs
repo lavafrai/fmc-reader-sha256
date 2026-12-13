@@ -1,6 +1,6 @@
 //! Packet codec. The SDK delivers whole messages, but may duplicate or reorder them.
 
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 pub const PACKET: usize = 128;
 pub const HEADER: usize = 14;
 pub const PAYLOAD: usize = PACKET - HEADER;
@@ -24,6 +24,13 @@ pub mod op {
     pub const DELETE: u8 = 13;
     pub const GC: u8 = 14;
     pub const CLOSE: u8 = 15;
+    pub const READ_OVERLAY: u8 = 16;
+    pub const SET_FORMAT: u8 = 17;
+    pub const WRITE_LZ4: u8 = 18;
+    pub const TX_STATUS: u8 = 19;
+    pub const RESUME: u8 = 20;
+    /// Only a still-damaged edits file may be discarded. Payload is ID + base hash.
+    pub const DISCARD_DAMAGED_EDITS: u8 = 21;
 }
 
 pub mod status {

@@ -135,6 +135,17 @@ impl<'a> Server<'a> {
 
     /// Call once per Api::recv, after draining outgoing replies.
     pub fn receive(&mut self, store: &mut Store<'_, impl Backend>, bytes: &[u8], now_ms: u32) {
+        self.receive_with_history(store, bytes, now_ms, &mut []);
+    }
+    /// Keep the same history between packets. The active transfer borrows it
+    /// only during this call. Plain-only clients can use receive instead.
+    pub fn receive_with_history(
+        &mut self,
+        store: &mut Store<'_, impl Backend>,
+        bytes: &[u8],
+        now_ms: u32,
+        history: &mut [u8],
+    ) {
         self.processed = false;
         self.tick(now_ms);
         let Some(fragment) = Fragment::parse(bytes) else {
@@ -192,7 +203,10 @@ impl<'a> Server<'a> {
             }
         };
         self.assembly = Assembly::default();
-        let (result, len) = match self.transfer.run(store, request.op, self.data, size) {
+        let (result, len) = match self
+            .transfer
+            .run(store, request.op, self.data, size, history)
+        {
             Ok(n) => (status::OK, n),
             Err(error) => {
                 self.transfer.progress = None;

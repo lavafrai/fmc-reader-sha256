@@ -1,5 +1,7 @@
 mod display;
 mod faults;
+mod overlay;
+mod snapshots;
 mod transactions;
 
 use crate::*;

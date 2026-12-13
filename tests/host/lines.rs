@@ -4,6 +4,34 @@ use crate::file_font::FileFont;
 
 #[test]
 #[ignore = "requires SANS32_FONT"]
+fn keyboard_glyphs_match_centered_a2_lines_without_preparing_another_line() {
+    crate::engine::run(|engine| {
+        let mut storage = [0; 1600];
+        let mut line = CachedLine::new(&mut storage);
+        for (ch, px) in [('Й', 26), ('A', 32), ('!', 26), ('g', 20)] {
+            line.prepare(engine, &ch.to_string(), px).unwrap();
+            let bounds = line.metrics();
+            let pen = Q16::pixels(24 - (bounds.width / 2) as i16 - bounds.left);
+            let baseline = Q16::pixels(24 - (bounds.height / 2) as i16 - bounds.top);
+            let mut reference = [0x2345; 48 * 48];
+            let mut actual = reference;
+            Surface::new(&mut reference, 48, 48, false)
+                .unwrap()
+                .draw_on(&line, pen, baseline, 0xffff, 0x2345);
+            let before = engine.stats();
+            Surface::new(&mut actual, 48, 48, false)
+                .unwrap()
+                .draw_symbol(engine, ch, px, (24, 24), 0xffff, 0x2345)
+                .unwrap();
+            assert!(reference == actual, "different pixels for {ch}");
+            assert_eq!(before.line_misses, engine.stats().line_misses);
+            assert_eq!(before.misses, engine.stats().misses);
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires SANS32_FONT"]
 fn independent_line_slots_and_fractional_metrics() {
     let mut font = FileFont::open().unwrap();
     let mut pool = [0; 8192];
@@ -37,7 +65,8 @@ fn independent_line_slots_and_fractional_metrics() {
     assert_eq!(engine.measure("р", 16).unwrap().advance, Q16(317 << 11));
     assert_eq!(engine.measure(" ", 24).unwrap().width, 0);
     assert_eq!(engine.measure("", 0), Err(Error::InvalidSize));
-    assert_eq!(engine.measure("A", 33), Err(Error::InvalidSize));
+    assert!(engine.measure("A", 40).is_ok());
+    assert_eq!(engine.measure("A", 41), Err(Error::InvalidSize));
 
     #[cfg(not(feature = "missing-glyph-box"))]
     assert_eq!(engine.measure("\u{10ffff}", 24), Err(Error::MissingGlyph));

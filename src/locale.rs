@@ -17,9 +17,35 @@ pub const SAVED: &str = text("Saved", "Сохранено");
 pub const MENU: &str = text("Menu · ", "Меню · ");
 pub const LIBRARY: &str = text("Library", "В библиотеку");
 pub const TEXT_SIZE: &str = text("Text size", "Размер текста");
+pub const TEXT_SETTINGS: &str = text("Text & format", "Текст и формат");
+pub const PLAIN_TEXT: &str = text("Plain text", "Без разметки");
+pub const MARKDOWN: &str = "Markdown";
+pub const LINK_TARGET: &str = text("Link destination", "Адрес ссылки");
+pub const CLOSE: &str = text("Close", "Закрыть");
 pub const GO_TO_START: &str = text("Go to start", "В начало");
 pub const KEEP_BOOKMARKS: &str = text("Keeps your bookmarks · ", "Закладки сохранятся · ");
 pub const CONFIRM_START: &str = text("Go to start?", "Перейти в начало?");
+
+// Document navigation
+use watch_keyboard::Layout;
+#[cfg(feature = "locale-ru")]
+pub const SEARCH_LAYOUTS: &[Layout] = &[Layout::RUSSIAN, Layout::ENGLISH, Layout::NUMERIC];
+#[cfg(not(feature = "locale-ru"))]
+pub const SEARCH_LAYOUTS: &[Layout] = &[Layout::ENGLISH, Layout::NUMERIC];
+
+pub const SEARCH: &str = text("Search", "Поиск");
+pub const SEARCH_UP: &str = text("Searching above", "Ищу выше");
+pub const SEARCH_DOWN: &str = text("Searching below", "Ищу ниже");
+pub const NO_MATCHES: &str = text("No matches", "Совпадений нет");
+pub const NO_MORE_UP: &str = text("No more above", "Выше больше нет");
+pub const NO_MORE_DOWN: &str = text("No more below", "Ниже больше нет");
+pub const PAUSED: &str = text("Paused", "Пауза");
+pub const RESUME: &str = text("Resume", "Продолжить");
+pub const READ: &str = text("Read", "Читать");
+pub const FIND_LINK: &str = text("Finding destination", "Ищу раздел");
+pub const LINK_MISSING: &str = text("Target not found", "Цель не найдена");
+pub const CHOOSE_TARGET: &str = text("Choose document", "Выберите документ");
+pub const PARTIAL_LIST: &str = text("Incomplete list", "Список неполный");
 
 // Bookmarks
 pub const BOOKMARKS: &str = text("Bookmarks", "Закладки");
@@ -41,7 +67,6 @@ pub const DOCUMENT_INFO: &str = text("Document info", "О документе");
 pub const CRC32: &str = "CRC32";
 pub const SHA_PREFIX: &str = text("SHA-256 prefix", "SHA-256 · начало");
 pub const ID: &str = "ID";
-pub const VERSION: &str = text("Version", "Версия");
 pub const DOCUMENT_SIZE: &str = text("Document size", "Размер документа");
 pub const BYTE_OFFSET: &str = text("Byte offset", "Позиция в байтах");
 pub const DOCUMENT: &str = text("document", "документ");
@@ -76,12 +101,26 @@ pub const MISSING_GLYPH: &str = text("Missing character", "Нет символа
 pub const READ_ERROR: &str = text("Read error", "Ошибка чтения");
 pub const FONT_ERROR: &str = text("Font error", "Ошибка шрифта");
 pub const STORAGE_FULL: &str = text("Storage full", "Нет места");
-pub const BUSY: &str = text("Finish syncing first", "Завершите обмен");
+pub const BUSY: &str = text("Storage busy", "Хранилище занято");
+pub const PENDING_UPDATE: &str = text("Unfinished upload", "Загрузка прервана");
+pub const RESUME_ON_PC: &str = text("Resume on PC or run", "Продолжите на ПК или");
+pub const DAMAGED_EDITS: &str = text("Unreadable edits", "Ошибка отметок");
+pub const EXPORT_BASE: &str = text("Save original on PC", "Сохраните оригинал на ПК");
+pub const TASK_FAILED: &str = text("Checkbox not saved", "Отметка не сохранена");
+pub const PATCH_LIMIT: &str = text("Edit limit reached", "Лимит отметок");
+pub const MERGE_ON_PC: &str = text("Merge edits on PC", "Объедините правки на ПК");
 pub const CORRUPT: &str = text("Corrupt data", "Данные повреждены");
 pub const CONFLICT: &str = text("Document changed", "Документ изменён");
 pub const STORAGE_ERROR: &str = text("Storage error", "Ошибка хранилища");
+pub const LIBRARY_ERROR: &str =
+    text("Storage error. Reopen Reader", "Сбой чтения. Откройте заново");
 pub const TITLE_ERROR: &str = text("Title unavailable", "Название недоступно");
 pub const TITLE_TOO_LONG: &str = text("Title too long", "Слишком длинное имя");
+
+// CLI syntax is the same in both locales.
+pub const ABORT_UPLOAD: &str = "reader-cli abort";
+pub const GET_DOCUMENT: &str = "reader-cli get ";
+pub const BASE_OUTPUT: &str = " --base -o doc";
 
 // Numbers and units. Suffixes include the space after the value.
 pub const DECIMAL: &str = text(".", ",");
@@ -90,6 +129,7 @@ pub const BELOW_PERCENT: &str = "<1%";
 pub const PERCENT: &str = "%";
 pub const PERCENT_SEPARATOR: &str = "% · ";
 pub const CODE_SEPARATOR: &str = "· ";
+pub const SETTING_SEPARATOR: &str = " · ";
 pub const SLASH: &str = " / ";
 pub const ELLIPSIS: &str = "…";
 pub const OF: &str = text(" of ", " из ");

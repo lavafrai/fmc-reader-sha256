@@ -4,10 +4,14 @@
 //! original document, even when the displayed text expands a tab or skips a BOM.
 
 mod index;
+mod markdown;
+pub use markdown::{
+    Decoration, Markdown, Marker, Search, SearchStep, StyledLine, fold, preview_markdown,
+};
 
 pub use index::{Index, Seek};
 
-use reader_text::{Checkpoint, Engine, Error, LineMetrics, Q16, ReadAt, scale};
+use reader_text::{Checkpoint, Engine, Error, FontMetrics, LineMetrics, Q16, ReadAt, scale};
 
 pub const KEY_BYTES: usize = 192;
 // Look ahead across a complete scalar and a possible CRLF after the prefix.
@@ -78,10 +82,10 @@ impl TextLayout {
             }
             Err(_) => return Err(Error::Io),
         };
-        let skip = if start == 0 && prefix.starts_with('\u{feff}') {
-            3
+        let text = if start == 0 {
+            prefix.strip_prefix('\u{feff}').unwrap_or(prefix)
         } else {
-            0
+            prefix
         };
         let font = engine.font_metrics();
         let mut cursor = engine.cursor(self.px)?;
@@ -89,10 +93,10 @@ impl TextLayout {
         let mut last_word = None;
         let mut cluster = None;
         let mut size = 0;
-        let mut end = start + skip;
+        let mut end = start + (prefix.len() - text.len()) as u32;
         let mut separator = 0;
 
-        for ch in prefix[skip as usize..].chars() {
+        for ch in text.chars() {
             if ch == '\r' || ch == '\n' {
                 let crlf = ch == '\r' && raw.get((end - start + 1) as usize) == Some(&b'\n');
                 separator = if crlf { 2 } else { 1 };
@@ -158,7 +162,19 @@ impl TextLayout {
             previous = Some(ch);
         }
 
-        let metrics = cursor.metrics();
+        let line = self.finish(start, end, end + separator, cursor.metrics(), font)?;
+        let text = core::str::from_utf8(&buffer[..size]).map_err(|_| Error::Io)?;
+        Ok(Some((line, text)))
+    }
+
+    fn finish(
+        self,
+        start: u32,
+        end: u32,
+        next: u32,
+        metrics: LineMetrics,
+        font: FontMetrics,
+    ) -> Result<Line, Error> {
         let scale = |v| Q16::pixels(v).scaled(self.px, font.px).map(|p| p.round());
         // Keep a constant typographic box. Expand only for genuine outliers.
         let ascent = scale(font.typo_ascent)?.max(-i32::from(metrics.top));
@@ -167,20 +183,19 @@ impl TextLayout {
         let baseline = i16::try_from(ascent).map_err(|_| Error::Bounds)?;
         let height = i16::try_from(ascent + descent + i32::from(self.gap) + scale(font.line_gap)?)
             .map_err(|_| Error::Bounds)?;
-        if height <= 0 || end + separator <= start {
+        if height <= 0 || next <= start {
             return Err(Error::InvalidSize);
         }
 
         let line = Line {
             start,
             end,
-            next: end + separator,
+            next,
             metrics,
             baseline,
             height,
         };
-        let text = core::str::from_utf8(&buffer[..size]).map_err(|_| Error::Io)?;
-        Ok(Some((line, text)))
+        Ok(line)
     }
 }
 

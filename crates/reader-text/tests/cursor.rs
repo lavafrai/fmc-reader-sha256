@@ -106,7 +106,7 @@ fn checkpoint_restores_the_break_position_and_kerning_after_lru_eviction() {
 #[test]
 fn invalid_sizes_and_incompatible_checkpoints_leave_the_cursor_unchanged() {
     let checkpoint = with_engine(1, |engine| {
-        for size in [0, NATIVE + 1, u16::MAX] {
+        for size in [0, NATIVE * 5 / 4 + 1, u16::MAX] {
             assert!(matches!(engine.cursor(size), Err(Error::InvalidSize)));
         }
 

@@ -1,10 +1,47 @@
 use crate::{
-    Backend, Block, Error, MAX_BLOCK, MAX_DOCS, Meta, Progress, ReadingState, Result, Store,
-    backend::FILE_CHUNK, digest, format::*, gc::RECLAIM, verify::Verifier,
+    Backend, Block, Catalogue, Error, MAX_BLOCK, MAX_DOCS, Meta, Progress, ReadingState, Result,
+    Snapshot, Store, backend::FILE_CHUNK, digest, format::*, gc::RECLAIM, verify::Verifier,
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OverlayPolicy {
+    /// Keep edits on a same-base repair. Reject a different base with pending edits.
+    #[default]
+    Preserve = 0,
+    /// The sender has verified the new bytes are exactly the effective document.
+    /// Keep byte anchors, discard the now redundant overlay.
+    Materialize = 1,
+    /// Explicitly discard edits when publishing the replacement.
+    Replace = 2,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WriteRequest<'a> {
+    pub tx: u64,
+    pub expected: Snapshot,
+    pub title: &'a str,
+    pub len: u32,
+    pub hash: [u8; 32],
+    pub policy: OverlayPolicy,
+    pub markdown: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxStatus {
+    Unknown,
+    Staged(u32),
+    Committed(u32),
+    Conflict,
+}
+
+fn tx_id(root: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(root[at..at + 8].try_into().unwrap())
+}
 
 #[derive(Default)]
 pub(crate) struct Upload {
+    resuming: bool,
     started: bool,
     completed: u32,
     position: u32,
@@ -21,8 +58,7 @@ impl<B: Backend> Store<'_, B> {
         Ok(())
     }
 
-    /// id = version = 0 creates a document. Reopening the exact transaction
-    /// resumes its verified prefix. A different begin discards the old stage.
+    /// Blocking local helper. Sync clients should use begin_write and resume_step.
     pub fn begin(
         &mut self,
         id: u32,
@@ -31,31 +67,132 @@ impl<B: Backend> Store<'_, B> {
         len: u32,
         hash: [u8; 32],
     ) -> Result<u32> {
+        let expected = if id == 0 && version == 0 {
+            Snapshot::default()
+        } else {
+            self.checked(id, version)?;
+            self.snapshot(id)?
+        };
+        let req = WriteRequest {
+            tx: 0,
+            expected,
+            title,
+            len,
+            hash,
+            policy: OverlayPolicy::Preserve,
+            markdown: None,
+        };
+        let assigned = self.stage(req)?;
+        loop {
+            match self.resume_step() {
+                Ok(true) => return Ok(assigned),
+                Ok(false) => {}
+                Err(Error::Missing | Error::Corrupt | Error::Invalid) => {
+                    self.abort()?;
+                    let fresh = self.stage(req)?;
+                    self.resume_step()?;
+                    return Ok(fresh);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Start or reopen a request. Updates use the published title; renaming is
+    /// a separate edit. Call resume_step until it returns true before offer.
+    /// Busy means cleanup must finish or another request needs explicit abort.
+    pub fn begin_write(&mut self, req: WriteRequest<'_>) -> Result<u32> {
+        self.ensure_valid()?;
+        if req.tx == 0 {
+            return Err(Error::Invalid);
+        }
+        if tx_id(self.root, LAST_TX) == req.tx {
+            return Err(Error::Conflict);
+        }
+        self.stage(req)
+    }
+
+    fn stage(&mut self, req: WriteRequest<'_>) -> Result<u32> {
+        let WriteRequest {
+            tx,
+            expected,
+            title,
+            len,
+            hash,
+            policy,
+            markdown,
+        } = req;
         crate::validate_title(title)?;
-        self.gc()?;
-        let old = if id == 0 && version == 0 {
+        // Opening an empty library and the first sync can be minutes apart.
+        // A legacy root that was unreadable at boot must never be replaced.
+        if self.catalogue == Catalogue::New {
+            self.reload()?;
+            if self.catalogue != Catalogue::New {
+                return Err(Error::Conflict);
+            }
+        }
+        if tx == 0 {
+            self.gc()?;
+        } else if self.root[PHASE] != 0 {
+            return Err(Error::Busy);
+        }
+        let id = expected.id;
+        let title_hash = digest(title.as_bytes());
+        let old = if id == 0 {
+            if expected != Snapshot::default() || policy == OverlayPolicy::Materialize {
+                return Err(Error::Invalid);
+            }
             if self.len() >= MAX_DOCS {
                 return Err(Error::NoSpace);
             }
             Header::default()
         } else {
-            self.checked(id, version)?
+            let old = self.header(id)?;
+            if self.snapshot(id)? != expected || (tx != 0 && old.title_hash != title_hash) {
+                return Err(Error::Conflict);
+            }
+            if policy == OverlayPolicy::Preserve
+                && expected.overlay_hash.is_some()
+                && hash != expected.base_hash
+            {
+                return Err(Error::Conflict);
+            }
+            if policy == OverlayPolicy::Materialize
+                && (len != old.meta.len
+                    || expected.overlay_hash.is_none()
+                    || hash == expected.base_hash)
+            {
+                return Err(Error::Invalid);
+            }
+            old
         };
-        self.upload = Upload::default();
         let pending = Header::read(self.root, PENDING);
-        let next_version = version.checked_add(1).ok_or(Error::Conflict)?;
-        let title_hash = digest(title.as_bytes());
-        let next = if pending.meta.id != 0
+        let next_version = old.meta.version.checked_add(1).ok_or(Error::Conflict)?;
+        let format = markdown.map_or(0, |enabled| 1 + u8::from(enabled));
+        let expected_format = id != 0 && format != 0 && self.markdown(id)?;
+        let same_tx = pending.meta.id != 0 && tx_id(self.root, PENDING_TX) == tx;
+        let next = if same_tx
             && (pending.meta.id == id || id == 0)
             && pending.meta.version == next_version
             && pending.meta.len == len
             && pending.meta.hash == hash
             && pending.title_hash == title_hash
-            && self.resume(&pending)?
+            && self.root[POLICY] == policy as u8
+            && self.root[FORMAT] == format
+            && self.matches_stage(expected)
         {
             pending
         } else {
-            self.abort()?;
+            if pending.meta.id != 0 {
+                if tx != 0 || tx_id(self.root, PENDING_TX) != 0 {
+                    return Err(if same_tx {
+                        Error::Conflict
+                    } else {
+                        Error::Busy
+                    });
+                }
+                self.abort()?;
+            }
             let id = if id == 0 {
                 let serial = word(self.root, NEXT_ID);
                 let next = serial.checked_add(1).ok_or(Error::NoSpace)?;
@@ -78,38 +215,103 @@ impl<B: Backend> Store<'_, B> {
                 manifest_bank: old.manifest_bank ^ 1,
             };
             next.write(self.root, PENDING);
+            self.root[PENDING_TX..PENDING_TX + 8].copy_from_slice(&tx.to_le_bytes());
+            self.root[POLICY] = policy as u8;
+            self.root[FORMAT] = format;
+            self.root[EXPECT_FORMAT] = u8::from(expected_format);
+            self.root[EXPECT_BASE..EXPECT_BASE + 32].copy_from_slice(&expected.base_hash);
+            self.root[HAS_PATCH] = u8::from(expected.overlay_hash.is_some());
+            if let Some(hash) = expected.overlay_hash {
+                self.root[EXPECT_PATCH..EXPECT_PATCH + 32].copy_from_slice(&hash);
+            }
             self.persist()?;
             next
         };
 
+        self.upload = Upload::default();
         self.write_title(&next, title)?;
-        self.upload.started = true;
+        self.upload.resuming = true;
         Ok(next.meta.id)
     }
 
-    fn resume(&mut self, doc: &Header) -> Result<bool> {
-        for i in 0..doc.meta.blocks {
-            let entry = match self.record(doc, i, true) {
-                Ok(entry) => entry,
-                Err(Error::Corrupt | Error::Missing) => return Ok(false),
-                Err(error) => return Err(error),
-            };
+    fn matches_stage(&self, snapshot: Snapshot) -> bool {
+        self.root[EXPECT_BASE..EXPECT_BASE + 32] == snapshot.base_hash
+            && (snapshot.id == 0
+                || self.root[FORMAT] == 0
+                || self.markdown(snapshot.id) == Ok(self.root[EXPECT_FORMAT] != 0))
+            && match snapshot.overlay_hash {
+                None => self.root[HAS_PATCH] == 0,
+                Some(hash) => {
+                    self.root[HAS_PATCH] == 1 && self.root[EXPECT_PATCH..EXPECT_PATCH + 32] == hash
+                }
+            }
+    }
+
+    fn check_stage(&mut self, doc: &Header) -> Result<()> {
+        if doc.meta.version != 1 {
+            let snapshot = self.snapshot(doc.meta.id)?;
+            if !self.matches_stage(snapshot) {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    /// The active stage and most recent successful commit survive restart.
+    pub fn tx_status(&mut self, tx: u64) -> Result<TxStatus> {
+        self.ensure_valid()?;
+        if tx == 0 {
+            return Err(Error::Invalid);
+        }
+        if tx_id(self.root, LAST_TX) == tx {
+            return Ok(TxStatus::Committed(word(self.root, LAST_ID)));
+        }
+        if tx_id(self.root, PENDING_TX) != tx || self.discarding() {
+            return Ok(TxStatus::Unknown);
+        }
+        let doc = Header::read(self.root, PENDING);
+        match self.check_stage(&doc) {
+            Ok(()) => Ok(TxStatus::Staged(doc.meta.id)),
+            Err(Error::Conflict) => Ok(TxStatus::Conflict),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Verify at most one stored block per call. The private tail may have
+    /// been interrupted and can be requested again without trusting its bytes.
+    pub fn resume_step(&mut self) -> Result<bool> {
+        self.ensure_valid()?;
+        if !self.upload.resuming || self.root[PHASE] != 0 {
+            return Err(Error::Busy);
+        }
+        let doc = Header::read(self.root, PENDING);
+        let i = self.upload.completed;
+        if i < doc.meta.blocks {
+            let entry = self.record(&doc, i, true)?;
             if entry.start != self.upload.position || entry.end() > doc.meta.len {
-                return Ok(false);
+                return Err(Error::Corrupt);
             }
             match self.accept(entry) {
+                Ok(()) if i + 1 < doc.meta.blocks => return Ok(false),
                 Ok(()) => {}
-                Err(Error::Missing | Error::Corrupt | Error::Invalid) => {
-                    // Only a private tail can be rewritten without restarting.
-                    return Ok(i + 1 == doc.meta.blocks && self.root[UNFINISHED] == 1);
-                }
+                Err(Error::Missing | Error::Corrupt | Error::Invalid)
+                    if i + 1 == doc.meta.blocks && self.root[UNFINISHED] == 1 => {}
                 Err(error) => return Err(error),
             }
         }
         // Individually valid blocks may belong to a changed source file.
-        Ok(self.upload.position == word(self.root, END)
-            && (self.upload.position != doc.meta.len
-                || self.upload.verifier.finish(&doc.meta.hash).is_ok()))
+        if self.upload.completed == doc.meta.blocks && doc.meta.blocks != 0 {
+            if self.upload.position != word(self.root, END) {
+                return Err(Error::Corrupt);
+            }
+            if self.upload.position == doc.meta.len {
+                self.upload.verifier.finish(&doc.meta.hash)?;
+            }
+        }
+        self.check_stage(&doc)?;
+        self.upload.resuming = false;
+        self.upload.started = true;
+        Ok(true)
     }
 
     pub fn staged(&self) -> u32 {
@@ -289,7 +491,29 @@ impl<B: Backend> Store<'_, B> {
     }
 
     pub fn commit(&mut self) -> Result<Meta> {
+        self.commit_with_markdown(None)
+    }
+
+    /// Publish content and rendering mode atomically. An unspecified mode
+    /// preserves an existing document setting and defaults to plain for new IDs.
+    pub fn commit_with_markdown(&mut self, markdown: Option<bool>) -> Result<Meta> {
         let next = self.pending()?;
+        self.check_stage(&next)?;
+        let tx = tx_id(self.root, PENDING_TX);
+        let markdown = if tx == 0 {
+            markdown
+        } else {
+            if markdown.is_some() {
+                return Err(Error::Invalid);
+            }
+            match self.root[FORMAT] {
+                0 => None,
+                1 => Some(false),
+                2 => Some(true),
+                _ => return Err(Error::Corrupt),
+            }
+        };
+        let materialize = self.root[POLICY] == OverlayPolicy::Materialize as u8;
         if self.staged_len() != next.meta.len || self.staged() != next.meta.blocks {
             return Err(Error::Invalid);
         }
@@ -307,23 +531,42 @@ impl<B: Backend> Store<'_, B> {
         } else {
             let old = self.checked(next.meta.id, next.meta.version - 1)?;
             let at = self.locate(next.meta.id)?;
-            let progress = self.remap(&old, &next, at)?;
+            let progress = if materialize {
+                Progress::read(self.root, at)
+            } else {
+                self.remap(&old, &next, at)?
+            };
             old.write(self.root, RETIRED);
             self.root[PHASE] = RECLAIM;
-            (at, progress, old.meta.hash == next.meta.hash)
+            (at, progress, materialize || old.meta.hash == next.meta.hash)
         };
         next.write(self.root, at);
         progress.write(self.root, at);
         // A different version may retain a remapped position, but the previous
         // end is no evidence that the new text has been read to the end.
-        if !unchanged {
+        if next.meta.version == 1 {
             self.root[at + DOC_FLAGS] = 0;
+        } else if !unchanged {
+            self.root[at + DOC_FLAGS] &= MARKDOWN;
+        }
+        if self.root[POLICY] != OverlayPolicy::Preserve as u8 {
+            self.root[at + DOC_FLAGS] &= !OVERLAY;
+        }
+        if let Some(enabled) = markdown {
+            change_markdown(self.root, at, enabled);
         }
         self.root[at + DOC_FLAGS] |= HAS_CRC;
         put(self.root, at + DOC_CRC, crc);
+        if tx != 0 {
+            self.root[LAST_TX..LAST_TX + 8].copy_from_slice(&tx.to_le_bytes());
+            put(self.root, LAST_ID, next.meta.id);
+        }
         self.clear_stage();
         self.persist()?;
-        let _ = self.gc();
+        // Local blocking writes clean up here. Sync callers drive gc_step.
+        if tx == 0 {
+            let _ = self.gc();
+        }
         Ok(next.meta)
     }
 

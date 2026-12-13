@@ -6,6 +6,9 @@ pub const PITCH: i32 = 116;
 pub const INFO_STEP: i32 = 34;
 pub const INFO_TOP: i32 = 108;
 pub const SIZES: [u16; 4] = [20, 24, 28, 32];
+pub const FORMATS: [&str; 2] = [crate::locale::PLAIN_TEXT, crate::locale::MARKDOWN];
+pub const TEXT_OPTIONS: usize = SIZES.len() + FORMATS.len();
+pub const LINK_ROWS: usize = 5;
 
 #[derive(Clone, Copy)]
 pub enum MenuItem {
@@ -13,6 +16,7 @@ pub enum MenuItem {
     AddBookmark,
     Bookmarks,
     Size,
+    Search,
     Start,
     Details,
     Delete,
@@ -24,6 +28,7 @@ pub const MENU_ITEMS: &[MenuItem] = &[
     MenuItem::AddBookmark,
     MenuItem::Bookmarks,
     MenuItem::Size,
+    MenuItem::Search,
     MenuItem::Start,
     MenuItem::Details,
     MenuItem::Delete,
@@ -35,12 +40,46 @@ pub const LEFT: Rect = Rect::button(62, 265, 150);
 pub const RIGHT: Rect = Rect::button(224, 265, 180);
 pub const CONFIRM: Rect = Rect::button(88, 170, 290);
 pub const CANCEL: Rect = Rect::button(102, 288, 262);
+pub const LINK_CLOSE: Rect = Rect::button(102, 296, 262);
+pub const QUERY: Rect = Rect::new(135, 38, 196, 76, 38);
+pub const PREVIOUS: Rect = Rect::new(70, 318, 86, 86, 43);
+pub const NEXT: Rect = Rect::new(310, 318, 86, 86, 43);
+pub const SEARCH_ACTION: Rect = Rect::new(165, 318, 136, 86, 43);
+pub const RETURN: Rect = Rect::new(414, 173, 48, 120, 20);
 pub const DISCONNECT: Rect = Rect::button(91, 284, 284);
 pub const NO_MARKS: Rect = Rect::button(100, 275, 266);
 pub const GOTO: Rect = Rect::button(60, 170, 346);
 pub const MARK_BACK: Rect = Rect::button(83, 287, 135);
 pub const REMOVE: Rect = Rect::button(230, 287, 153);
 pub const ERROR_BACK: Rect = Rect::button(77, 241, 312);
+
+impl super::Screen {
+    /// DOWN selects the target. An irreversible action also requires a
+    /// reliable UP inside the same button, including for very fast taps.
+    pub fn accepts_release(
+        self,
+        disconnecting: bool,
+        down: (i16, i16),
+        up: (i16, i16),
+        held_ms: u32,
+    ) -> bool {
+        if !(0..466).contains(&down.0) || !(0..466).contains(&down.1) {
+            return false;
+        }
+        let valid = (0..466).contains(&up.0) && (0..466).contains(&up.1) && up != (0, 0);
+        if (disconnecting
+            || matches!(self, Self::ConfirmDelete | Self::ConfirmRemove | Self::ConfirmStart))
+            && CONFIRM.hit(down.0.into(), down.1.into())
+            && !(valid && CONFIRM.hit(up.0.into(), up.1.into()))
+        {
+            return false;
+        }
+        // On ordinary taps the firmware may report a stale release point.
+        let dx = i32::from(up.0) - i32::from(down.0);
+        let dy = i32::from(up.1) - i32::from(down.1);
+        held_ms < 250 || !valid || dx * dx + dy * dy <= 32 * 32
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Rect {

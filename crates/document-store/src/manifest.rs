@@ -1,7 +1,7 @@
 use reader_text::{Error as TextError, ReadAt};
 use sha2::{Digest, Sha256};
 
-use crate::{Backend, Block, Error, Result, Store, format::*};
+use crate::{Backend, Block, CacheKey, Error, Result, Store, WORK_BYTES, format::*};
 
 pub struct Document<'s, 'a, B> {
     store: &'s mut Store<'a, B>,
@@ -24,9 +24,10 @@ impl<B: Backend> ReadAt for Document<'_, '_, B> {
     }
 }
 
-fn page_hash(name: &Name, data: &[u8]) -> [u8; 32] {
+pub(crate) fn file_hash(name: &Name, base: &[u8], data: &[u8]) -> [u8; 32] {
     Sha256::new()
         .chain_update(name.as_str())
+        .chain_update(base)
         .chain_update(data)
         .finalize()
         .into()
@@ -52,12 +53,18 @@ impl<'a, B: Backend> Store<'a, B> {
         if staged && number + 1 == doc.pages() {
             return Ok(&self.root[TAIL..TAIL + n]);
         }
-        let key = (doc.meta.id, doc.meta.version, number);
+        let key = CacheKey::Page(doc.meta.id, doc.meta.version, number);
         if self.page_key != Some(key) {
             self.page_key = None;
             let name = doc.page(number);
             let got = self.backend.read(name.as_str(), 0, self.scratch)?;
-            if got != n + 32 || page_hash(&name, &self.scratch[..n]) != self.scratch[n..n + 32] {
+            // The loader may return a prefix on an I/O fault. GC must keep
+            // the journal if the rest of the manifest is still on disk.
+            if got < n + 32 && self.backend.file_len(name.as_str())? == n + 32 {
+                return Err(Error::Io);
+            }
+            if got != n + 32 || file_hash(&name, &[], &self.scratch[..n]) != self.scratch[n..n + 32]
+            {
                 return Err(Error::Corrupt);
             }
             self.page_key = Some(key);
@@ -74,7 +81,7 @@ impl<'a, B: Backend> Store<'a, B> {
         let name = doc.page(number);
         let n = data_size(doc, number)?;
         let tail = &self.root[TAIL..TAIL + n];
-        let hash = page_hash(&name, tail);
+        let hash = file_hash(&name, &[], tail);
         self.scratch[..n].copy_from_slice(tail);
         self.scratch[n..n + 32].copy_from_slice(&hash);
         self.backend
@@ -131,21 +138,29 @@ impl<'a, B: Backend> Store<'a, B> {
         Err(Error::Corrupt)
     }
 
-    pub fn read_at(&mut self, id: u32, mut offset: u32, mut out: &mut [u8]) -> Result<()> {
+    /// Read immutable source bytes, matching Meta::hash and the block manifest.
+    pub fn read_base_at(&mut self, id: u32, mut offset: u32, mut out: &mut [u8]) -> Result<()> {
         let doc = self.header(id)?;
         if offset > doc.meta.len || out.len() > (doc.meta.len - offset) as usize {
             return Err(Error::Invalid);
         }
         while !out.is_empty() {
             let entry = self.containing(&doc, offset)?;
-            let n = out.len().min((entry.end() - offset) as usize);
+            let remaining = (entry.end() - offset) as usize;
+            let n = out.len().min(remaining);
             let (part, rest) = out.split_at_mut(n);
             let name = Name::data(entry.serial);
-            if self
-                .backend
-                .read(name.as_str(), offset - entry.start, part)?
-                != n
-            {
+            let skip = offset - entry.start;
+            // The loader skips in chunks the size of the read. Give checkbox
+            // probes and short block tails a whole page. Keep ordinary reads
+            // exact so the loader can continue streaming from the same file.
+            if skip != 0 && n < WORK_BYTES && (n == 1 || n == remaining) {
+                self.page_key = None;
+                if self.backend.read(name.as_str(), skip, self.scratch)? < n {
+                    return Err(Error::Corrupt);
+                }
+                part.copy_from_slice(&self.scratch[..n]);
+            } else if self.backend.read(name.as_str(), skip, part)? != n {
                 return Err(Error::Corrupt);
             }
             offset += n as u32;

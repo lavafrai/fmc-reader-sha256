@@ -5,18 +5,39 @@ use fmc_reader::reader::{Input, LINE_SLOTS, Reader, Screen, WORK_BYTES, surface}
 use reader_core::{MAX_ROWS, Slot};
 use reader_text::{Engine, Paged, ReadAt, Surface};
 
+#[test]
+fn confirmation_requires_release_on_the_same_button() {
+    let press = (232, 223);
+    for (screen, disconnecting) in [
+        (Screen::ConfirmDelete, false),
+        (Screen::ConfirmRemove, false),
+        (Screen::ConfirmStart, false),
+        (Screen::Library, true),
+    ] {
+        for ms in [0, 125, 249, 250, 600] {
+            assert!(screen.accepts_release(disconnecting, press, (233, 227), ms));
+            assert!(!screen.accepts_release(disconnecting, (i16::MIN, i16::MIN), press, ms));
+            for up in [(232, 336), (0, 0), (-1, 200), (90, 173), (466, 200)] {
+                assert!(!screen.accepts_release(disconnecting, press, up, ms));
+            }
+        }
+    }
+    assert!(Screen::Keyboard.accepts_release(false, press, (232, 336), 125));
+    assert!(!Screen::Keyboard.accepts_release(false, press, (232, 336), 250));
+}
+
 pub(super) fn run_reader(test: impl FnOnce(&mut Engine<Paged<FileFont>>, Reader, Server)) {
     run(|engine| {
         let mut sync = [0; document_sync::WORK_BYTES];
         let mut memory = vec![0; WORK_BYTES];
-        let mut index = [0; 1024];
+        let mut index = [0; 704];
         let mut slots = std::array::from_fn::<_, LINE_SLOTS, _>(|_| Slot::default());
         let reader = Reader::new(&mut slots, &mut index, &mut memory).unwrap();
         test(engine, reader, Server::new(&mut sync).unwrap());
     });
 }
 
-fn put(store: &mut Store<Ram>, name: &str, text: &str) -> u32 {
+pub(super) fn put(store: &mut Store<Ram>, name: &str, text: &str) -> u32 {
     let source = text.as_bytes();
     let id = store
         .begin(0, 0, name, source.len() as u32, digest(source))
@@ -34,7 +55,7 @@ fn put(store: &mut Store<Ram>, name: &str, text: &str) -> u32 {
     id
 }
 
-fn prepare(
+pub(super) fn prepare(
     reader: &mut Reader,
     store: &mut Store<impl document_store::Backend>,
     engine: &mut Engine<impl ReadAt>,
@@ -49,7 +70,7 @@ fn prepare(
     panic!("reader did not settle");
 }
 
-fn settle(reader: &mut Reader, store: &mut Store<Ram>, now: &mut u32) {
+pub(super) fn settle(reader: &mut Reader, store: &mut Store<Ram>, now: &mut u32) {
     for _ in 0..60 {
         *now += 16;
         reader.turn_time(store, 16, *now).unwrap();
@@ -185,8 +206,8 @@ fn library_to_reading_restart_resize_bookmarks_and_deletion() {
         act!(reader, store, Input::Tap(193, 133));
         assert_eq!(reader.screen(), Screen::Menu);
         assert_eq!(reader.progress().px, 20);
-        // The size selector returns to the same row. The next item is Start.
-        act!(reader, store, Input::Turn(1));
+        // The size selector returns to the same row. Skip Search to reach Start.
+        act!(reader, store, Input::Turn(2));
         let menu = frame(&mut reader, &mut store, &server, engine, "menu-start");
         act!(reader, store, Input::Tap(193, 365));
         assert_eq!(reader.screen(), Screen::ConfirmStart);
@@ -226,7 +247,7 @@ fn library_to_reading_restart_resize_bookmarks_and_deletion() {
         prepare(&mut reader, &mut store, engine);
         assert!(earlier == frame(&mut reader, &mut store, &server, engine, "restart"));
         act!(reader, store, Input::Tap(27, 233));
-        act!(reader, store, Input::Turn(3));
+        act!(reader, store, Input::Turn(4));
         let saved = reader.progress();
         act!(reader, store, Input::Tap(220, 220));
         assert_eq!(reader.screen(), Screen::ConfirmStart);
@@ -276,7 +297,7 @@ fn library_to_reading_restart_resize_bookmarks_and_deletion() {
         frame(&mut reader, &mut store, &server, engine, "no-marks");
         act!(reader, store, Input::Tap(233, 328));
         assert_eq!(reader.screen(), Screen::Menu);
-        act!(reader, store, Input::Turn(4));
+        act!(reader, store, Input::Turn(5));
         let bottom = frame(&mut reader, &mut store, &server, engine, "menu-bottom");
         act!(reader, store, Input::Turn(1));
         assert!(bottom == frame(&mut reader, &mut store, &server, engine, "menu-limit"));
@@ -355,7 +376,7 @@ fn tall_title_fits_the_delete_confirmation() {
             .input(Input::Tap(27, 233), 0, &mut store, &mut server)
             .unwrap();
         reader
-            .input(Input::Turn(4), 400, &mut store, &mut server)
+            .input(Input::Turn(5), 400, &mut store, &mut server)
             .unwrap();
         let mut now = 400;
         settle(&mut reader, &mut store, &mut now);
@@ -546,30 +567,49 @@ fn repeated_taps_cannot_remove_a_bookmark_and_back_keeps_the_scrolled_selection(
     assert_eq!(changed.bookmarks[..4], [0, 9, 16, 36]);
 }
 
-struct Full {
+pub(super) struct FailingStorage {
     storage: Ram,
     reads: usize,
+    fail_after_save: bool,
 }
 
-impl Full {
-    fn new(storage: Ram) -> Self {
-        Self { storage, reads: 0 }
+impl FailingStorage {
+    pub(super) fn full(storage: Ram) -> Self {
+        Self {
+            storage,
+            reads: 0,
+            fail_after_save: false,
+        }
+    }
+
+    pub(super) fn after_save(storage: Ram) -> Self {
+        Self {
+            fail_after_save: true,
+            ..Self::full(storage)
+        }
     }
 }
 
-impl document_store::Backend for Full {
+impl document_store::Backend for FailingStorage {
     fn load(&mut self, data: &mut [u8]) -> document_store::Result<usize> {
         self.storage.load(data)
     }
-    fn save(&mut self, _: &[u8]) -> document_store::Result<()> {
-        Err(document_store::Error::NoSpace)
+    fn save(&mut self, bytes: &[u8]) -> document_store::Result<()> {
+        if !self.fail_after_save {
+            return Err(document_store::Error::NoSpace);
+        }
+        self.storage.save(bytes)?;
+        Err(document_store::Error::Io)
     }
     fn read(&mut self, name: &str, skip: u32, dst: &mut [u8]) -> document_store::Result<usize> {
         self.reads += 1;
         self.storage.read(name, skip, dst)
     }
-    fn write(&mut self, _: &str, _: &[u8], _: bool) -> document_store::Result<()> {
-        Err(document_store::Error::NoSpace)
+    fn write(&mut self, name: &str, bytes: &[u8], append: bool) -> document_store::Result<()> {
+        if !self.fail_after_save {
+            return Err(document_store::Error::NoSpace);
+        }
+        self.storage.write(name, bytes, append)
     }
     fn delete(&mut self, name: &str) -> document_store::Result<()> {
         self.storage.delete(name)
@@ -603,7 +643,7 @@ fn failure_messages_render_with_and_without_unsaved_changes() {
         }
 
         put(&mut store, "Note", "Test");
-        let mut store = Store::open(Full::new(store.into_backend()), &mut data).unwrap();
+        let mut store = Store::open(FailingStorage::full(store.into_backend()), &mut data).unwrap();
         reader.open(&store, 0).unwrap();
         prepare(&mut reader, &mut store, engine);
         let failure = reader
@@ -646,7 +686,7 @@ fn five_cached_library_rows_scroll_back_without_file_reads_or_glyph_work() {
         for title in ["Море", "Ветер", "Harbour", "砂浜", "Планы"] {
             put(&mut store, title, title);
         }
-        let mut store = Store::open(Full::new(store.into_backend()), &mut data).unwrap();
+        let mut store = Store::open(FailingStorage::full(store.into_backend()), &mut data).unwrap();
         let mut pixels = vec![0; 466 * 466];
         let mut surface = Surface::new(&mut pixels, 466, 466, true).unwrap();
         let mut now = 0;
@@ -688,7 +728,7 @@ fn full_catalogue_reuses_idle_masks_and_yields_between_titles() {
             let title = format!("{} · {i:02}", "Документ 中文 한글 ".repeat(24));
             put(&mut store, &title, "Проверка");
         }
-        let mut store = Store::open(Full::new(store.into_backend()), &mut data).unwrap();
+        let mut store = Store::open(FailingStorage::full(store.into_backend()), &mut data).unwrap();
         for _ in 0..store.len() {
             assert!(reader.warm_list(&mut store, engine));
         }
@@ -732,7 +772,7 @@ fn full_storage_cannot_trap_user_in_a_save_retry_loop() {
     let mut data = [0; 10240];
     let mut store = Store::open(Ram::default(), &mut data).unwrap();
     let id = put(&mut store, "Проверка", "Несколько слов");
-    let mut store = Store::open(Full::new(store.into_backend()), &mut data).unwrap();
+    let mut store = Store::open(FailingStorage::full(store.into_backend()), &mut data).unwrap();
     let mut sync = [0; document_sync::WORK_BYTES];
     let mut server = Server::new(&mut sync).unwrap();
     let mut memory = vec![0; WORK_BYTES];
@@ -765,4 +805,149 @@ fn full_storage_cannot_trap_user_in_a_save_retry_loop() {
             .input(Input::Back, 1000, &mut store, &mut server)
             .unwrap()
     );
+}
+
+#[test]
+#[ignore = "requires SANS32_FONT"]
+fn markdown_format_is_per_document_and_returns_to_the_menu() {
+    run_reader(|engine, mut reader, mut server| {
+        let mut data = [0; 10240];
+        let mut store = Store::open(Ram::default(), &mut data).unwrap();
+        let id = put(&mut store, "Notes", "[Chapter](#one)\n\n# First chapter");
+        let other = put(&mut store, "Plain", "Another document");
+        reader.open(&store, 0).unwrap();
+        prepare(&mut reader, &mut store, engine);
+        let plain = frame(&mut reader, &mut store, &server, engine, "format-plain");
+        reader
+            .input(Input::Tap(97, 136), 0, &mut store, &mut server)
+            .unwrap();
+        assert_eq!(reader.screen(), Screen::Reading);
+        let mut now = 0;
+        for enabled in [true, false] {
+            for input in [
+                Input::Tap(27, 233),
+                Input::Turn(1),
+                Input::Tap(193, 365),
+                Input::Turn(2),
+            ] {
+                now += 400;
+                reader.input(input, now, &mut store, &mut server).unwrap();
+                if matches!(input, Input::Turn(_)) {
+                    settle(&mut reader, &mut store, &mut now);
+                }
+            }
+            assert_eq!(reader.screen(), Screen::Size);
+            let name = if enabled {
+                "format-list-plain"
+            } else {
+                "format-list-markdown"
+            };
+            frame(&mut reader, &mut store, &server, engine, name);
+            now += 400;
+            let y = if enabled { 365 } else { 249 };
+            reader
+                .input(Input::Tap(193, y), now, &mut store, &mut server)
+                .unwrap();
+            assert_eq!(reader.screen(), Screen::Menu);
+            assert_eq!(store.markdown(id), Ok(enabled));
+            assert_eq!(store.markdown(other), Ok(false));
+            let name = if enabled {
+                "format-menu-markdown"
+            } else {
+                "format-menu-plain"
+            };
+            frame(&mut reader, &mut store, &server, engine, name);
+            prepare(&mut reader, &mut store, engine);
+            now += 400;
+            reader
+                .input(Input::Back, now, &mut store, &mut server)
+                .unwrap();
+            assert_eq!(reader.screen(), Screen::Reading);
+            let after = frame(&mut reader, &mut store, &server, engine, "format-return");
+            assert_eq!(after != plain, enabled);
+            now += 400;
+            reader
+                .input(Input::Back, now, &mut store, &mut server)
+                .unwrap();
+            reader.open(&store, 0).unwrap();
+            prepare(&mut reader, &mut store, engine);
+            assert!(after == frame(&mut reader, &mut store, &server, engine, "format-reopen"));
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires SANS32_FONT"]
+fn markdown_link_overlay_scrolls_independently_and_closes_without_reflow() {
+    run_reader(|engine, mut reader, mut server| {
+        let mut data = [0; 10240];
+        let mut store = Store::open(Ram::default(), &mut data).unwrap();
+        let url = concat!(
+            "https://example.org/reader/guide/markdown/links-and-bookmarks/",
+            "getting-started?language=en&document=manual&edition=2026#navigation"
+        );
+        let text = format!(
+            "[Reader guide]({url})\n[First steps](#first-steps)\n\n# First steps\n\
+             Open a document from your library. Use the crown to scroll through the text."
+        );
+        let id = put(&mut store, "Links", &text);
+        store.set_markdown(id, true).unwrap();
+        reader.open(&store, 0).unwrap();
+        prepare(&mut reader, &mut store, engine);
+        let before = frame(&mut reader, &mut store, &server, engine, "links-reading");
+        let progress = reader.progress();
+
+        let mut now = 400;
+        let tap = Input::Tap(97, 136);
+        reader
+            .input(Input::Turn(1), now, &mut store, &mut server)
+            .unwrap();
+        assert!(reader.moving());
+        reader.input(tap, now, &mut store, &mut server).unwrap();
+        assert!(!reader.moving());
+        assert_eq!(reader.screen(), Screen::Reading);
+        now += 400;
+        reader.input(tap, now, &mut store, &mut server).unwrap();
+        assert_eq!(reader.screen(), Screen::Link(url.len() as u16));
+        let top = frame(&mut reader, &mut store, &server, engine, "link-start");
+        reader
+            .input(Input::Turn(5), now, &mut store, &mut server)
+            .unwrap();
+        settle(&mut reader, &mut store, &mut now);
+        let end = frame(&mut reader, &mut store, &server, engine, "link-end");
+        assert!(top != end);
+        reader
+            .input(Input::Turn(-1), now, &mut store, &mut server)
+            .unwrap();
+        assert!(reader.moving(), "Close remains fixed while scrolling");
+        reader
+            .input(Input::Tap(233, 349), now, &mut store, &mut server)
+            .unwrap();
+        assert_eq!(reader.screen(), Screen::Reading);
+        assert!(before == frame(&mut reader, &mut store, &server, engine, "link-closed"));
+
+        reader
+            .input(Input::Tap(97, 178), now + 400, &mut store, &mut server)
+            .unwrap();
+        assert_eq!(reader.screen(), Screen::Searching);
+        frame(&mut reader, &mut store, &server, engine, "link-anchor");
+        reader
+            .input(Input::Back, now + 800, &mut store, &mut server)
+            .unwrap();
+        assert_eq!(reader.screen(), Screen::Reading);
+        assert_eq!(reader.progress(), progress);
+        assert!(before == frame(&mut reader, &mut store, &server, engine, "link-back"));
+        reader
+            .input(Input::Tap(97, 178), now + 1200, &mut store, &mut server)
+            .unwrap();
+        prepare(&mut reader, &mut store, engine);
+        assert_eq!(reader.screen(), Screen::Reading);
+        let destination = frame(&mut reader, &mut store, &server, engine, "link-target");
+        assert_ne!(before, destination);
+        reader
+            .input(Input::Tap(438, 233), now + 1600, &mut store, &mut server)
+            .unwrap();
+        prepare(&mut reader, &mut store, engine);
+        assert_eq!(progress, reader.progress());
+    });
 }

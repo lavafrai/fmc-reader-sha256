@@ -80,7 +80,7 @@ fn cropped_and_overlapping_rows_match_rgb565_source_over() {
                 (8, 8, 7, 3, 0xffff),
                 (12, 4, 4, 5, 0),
             ] {
-                display.draw_mask(&mask, left, top, (width, height), fg, None);
+                display.draw_mask(&mask, (left, top), (width, height), fg, None, None);
                 for (i, dst) in expected.iter_mut().enumerate() {
                     let (x, y) = ((i % SIDE) as i32, (i / SIDE) as i32);
                     if round && (2 * x - 18).pow(2) + (2 * y - 18).pow(2) > 19 * 19 {
@@ -107,10 +107,10 @@ fn solid_fill_and_custom_palette_agree_with_blending_on_rounded_edges() {
         let mut expected = actual;
         let mut surface = Surface::new(&mut actual, 19, 19, true).unwrap();
         surface.set_palette(&FAST);
-        surface.draw_mask(&mask, -1, 3, (20, 16), fg, Some(bg));
+        surface.draw_mask(&mask, (-1, 3), (20, 16), fg, Some(bg), None);
         Surface::new(&mut expected, 19, 19, true)
             .unwrap()
-            .draw_mask(&mask, -1, 3, (20, 16), fg, None);
+            .draw_mask(&mask, (-1, 3), (20, 16), fg, None, None);
         assert_eq!(actual, expected);
     }
 }
@@ -127,7 +127,7 @@ fn palette_at_creation_matches_switching_on_first_draw() {
         switched.set_palette(&READING);
         for surface in [&mut direct, &mut switched] {
             surface.clear(0);
-            surface.draw_mask(&mask, 0, 0, (32, 32), fg, Some(0));
+            surface.draw_mask(&mask, (0, 0), (32, 32), fg, Some(0), None);
         }
         assert_eq!(actual, expected);
     }

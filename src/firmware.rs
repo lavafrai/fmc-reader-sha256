@@ -50,3 +50,9 @@ pub fn supports_dvfs(api: &Api) -> bool {
     // Lookup, level update, set/unset wrappers and profile table setup.
     compatible(api) && fingerprint(core::iter::once(0x1012_1b70..0x1012_1fbc)) == 0x4317_9ffd
 }
+
+pub fn supports_storage(api: &Api) -> bool {
+    // FAT rename, opendir, readdir and closedir. File reads already use
+    // the wrappers verified at font startup.
+    compatible(api) && fingerprint(core::iter::once(0x1010_7704..0x1010_7eb0)) == 0xc346_6b18
+}

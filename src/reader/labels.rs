@@ -20,7 +20,8 @@ impl<const N: usize> Caption<N> {
     }
 
     pub fn text(&self) -> &str {
-        core::str::from_utf8(&self.data[..self.len]).unwrap()
+        // Every appended value ends at a scalar boundary.
+        core::str::from_utf8(&self.data[..self.len]).unwrap_or_else(|_| unreachable!())
     }
 
     pub fn digits(&mut self, mut n: u32, width: usize) -> &mut Self {
@@ -34,7 +35,8 @@ impl<const N: usize> Caption<N> {
                 break;
             }
         }
-        self.add(core::str::from_utf8(&buf[i.min(10 - width)..]).unwrap())
+        let digits = &buf[i.min(10 - width)..];
+        self.add(core::str::from_utf8(digits).unwrap_or_else(|_| unreachable!()))
     }
 
     pub fn number(&mut self, n: u32) -> &mut Self {
@@ -140,15 +142,17 @@ pub fn snippet<'a>(
     if store.read_at(doc.id, offset, bytes).is_err() {
         return locale::READ_ERROR;
     }
-    let text = match core::str::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(e) => core::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap(),
+    let valid = core::str::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), str::len);
+    let end = if store.markdown(doc.id) == Ok(true) {
+        reader_layout::preview_markdown(&mut bytes[..valid])
+    } else {
+        valid
     };
+    let text = core::str::from_utf8(&bytes[..end]).unwrap_or(locale::READ_ERROR);
+    let text = text.trim_start_matches(['\u{feff}', ' ', '\r', '\n', '\t']);
     let line = text
-        .trim_start_matches(['\u{feff}', ' ', '\r', '\n', '\t'])
-        .split(['\r', '\n', '\t'])
-        .next()
-        .unwrap_or("")
+        .split_once(['\r', '\n', '\t'])
+        .map_or(text, |(first, _)| first)
         .trim_end();
     if line.is_empty() {
         locale::BLANK_LINE
@@ -221,9 +225,12 @@ fn abbreviate(text: &str, count: usize, middle: bool, out: &mut Caption<192>) ->
     if left >= right || left + 3 + text.len() - right > 192 {
         return false;
     }
+    let (Some(head), Some(tail)) = (text.get(..left), text.get(right..)) else {
+        return false;
+    };
     out.len = 0;
-    out.add(text[..left].trim_end())
+    out.add(head.trim_end())
         .add(locale::ELLIPSIS)
-        .add(text[right..].trim_start_matches([' ', '–', '—']));
+        .add(tail.trim_start_matches([' ', '–', '—']));
     true
 }

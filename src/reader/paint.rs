@@ -42,8 +42,10 @@ pub fn pill(surface: &mut Surface, rect: Rect, color: u16) {
         53 => const { &profile::<53>() },
         46 => const { &profile::<46>() },
         43 => const { &profile::<43>() },
+        38 => const { &profile::<38>() },
         20 => const { &profile::<20>() },
         14 => const { &profile::<14>() },
+        12 => const { &profile::<12>() },
         4 => const { &profile::<4>() },
         _ => &[],
     };
@@ -58,11 +60,11 @@ pub fn pill(surface: &mut Surface, rect: Rect, color: u16) {
 }
 
 pub const RAIL: i32 = 158;
-const TRACK: [u16; 80] = {
+const TRACK: [u8; 80] = {
     let mut a = [0; 80];
     let mut i = 0;
     while i < 80 {
-        a[i] = 233 + (223usize * 223 - i * i).isqrt() as u16;
+        a[i] = (223usize * 223 - i * i).isqrt() as u8;
         i += 1;
     }
     a
@@ -72,7 +74,7 @@ pub fn arc(s: &mut Surface, start: i32, length: i32) {
     let begin = start - RAIL / 2;
     let end = begin + length;
     for y in -RAIL / 2..=RAIL / 2 {
-        let x = i32::from(TRACK[y.unsigned_abs() as usize]);
+        let x = CENTER + i32::from(TRACK[y.unsigned_abs() as usize]);
         s.fill_rect(
             x - 3,
             CENTER + y,
@@ -86,7 +88,7 @@ pub fn arc(s: &mut Surface, start: i32, length: i32) {
         );
     }
     for y in [begin, end] {
-        let x = i32::from(TRACK[y.unsigned_abs() as usize]);
+        let x = CENTER + i32::from(TRACK[y.unsigned_abs() as usize]);
         s.fill_rect(x - 2, CENTER + y - 2, 4, 5, LIME);
         s.fill_rect(x - 1, CENTER + y - 3, 2, 7, LIME);
     }
@@ -123,6 +125,10 @@ pub enum Icon {
     Start,
     Info,
     Close,
+    Search,
+    Space,
+    Up,
+    Down,
 }
 
 // Coordinates around the glyph centre. Horizontal/vertical strokes are single fills.
@@ -187,8 +193,12 @@ pub fn icon(s: &mut Surface, icon: Icon, x: i32, y: i32, color: u16) {
         ],
         Icon::Info => &[(0, 0, 0, 5), (0, -5, 0, -5)],
         Icon::Close => &[(-7, -7, 7, 7), (-7, 7, 7, -7)],
+        Icon::Search => &[(7, 7, 17, 17)],
+        Icon::Space => &[(-14, -4, -14, 4), (-14, 4, 14, 4), (14, 4, 14, -4)],
+        Icon::Up => &[(0, 14, 0, -14), (0, -14, -13, -1), (0, -14, 13, -1)],
+        Icon::Down => &[(0, -14, 0, 14), (0, 14, -13, 1), (0, 14, 13, 1)],
     };
-    if matches!(icon, Icon::Info) {
+    if matches!(icon, Icon::Info | Icon::Search) {
         for i in -11i32..=11 {
             let outer = ((144 - i * i) as u32).isqrt() as i32;
             let inner = ((100 - i * i).max(0) as u32).isqrt() as i32;

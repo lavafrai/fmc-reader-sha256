@@ -14,6 +14,7 @@ mod metrics;
 mod placeholder;
 pub mod scale;
 mod source;
+mod style;
 
 pub use cache::{CacheStats, GlyphCache};
 pub use draw::{Surface, TextPalette};
@@ -22,6 +23,7 @@ pub use layout::{Checkpoint, Cursor, Engine};
 pub use line::{CachedLine, LinePreparation};
 pub use metrics::{LineMetrics, Q16};
 pub use source::{PageStats, Paged, ReadAt};
+pub use style::{Runs, Style};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {

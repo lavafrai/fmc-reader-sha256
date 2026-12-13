@@ -11,16 +11,18 @@ mod chunk;
 mod format;
 mod gc;
 mod manifest;
+mod overlay;
 mod transaction;
 mod verify;
 
 pub use backend::Backend;
-#[cfg(target_os = "none")]
-pub use backend::Sdk;
 #[cfg(any(test, all(feature = "std", not(target_os = "none"))))]
 pub use backend::memory::Ram;
 pub use chunk::{MAX_BLOCK, MIN_BLOCK, TARGET_BLOCK, chunks, digest};
 pub use manifest::Document;
+pub use overlay::{MAX_PATCHES, Snapshot};
+pub use transaction::{OverlayPolicy, TxStatus, WriteRequest};
+pub use verify::crc32;
 
 use format::*;
 use transaction::Upload;
@@ -32,7 +34,9 @@ mod tests;
 pub const MAX_DOCS: usize = 16;
 pub const BOOKMARKS: usize = 16;
 pub const TITLE_MAX: usize = 1024;
-pub const STORE_BYTES: usize = 8192;
+const WORK_BYTES: usize = 2048;
+const MARKER: &str = "library";
+pub const STORE_BYTES: usize = ROOT_LEN + 2 * WORK_BYTES;
 /// Two additional KiB cache negative membership checks for manifest pages.
 pub const FAST_STORE_BYTES: usize = STORE_BYTES + 2048;
 
@@ -50,6 +54,7 @@ pub fn validate_title(title: &str) -> Result<()> {
 pub enum Error {
     Io,
     NoSpace,
+    PatchLimit,
     Corrupt,
     Invalid,
     Missing,
@@ -113,19 +118,27 @@ impl Default for Progress {
 enum Catalogue {
     New,
     Stored,
+    DeferMarker,
     Invalid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheKey {
+    Page(u32, u32, u32),
+    Overlay(u32, usize),
 }
 
 pub struct Store<'a, B> {
     backend: B,
-    root: &'a mut [u8],
-    scratch: &'a mut [u8],
-    buffer: &'a mut [u8],
+    root: &'a mut [u8; ROOT_LEN],
+    scratch: &'a mut [u8; WORK_BYTES],
+    buffer: &'a mut [u8; WORK_BYTES],
     hints: &'a mut [u8],
     upload: Upload,
     // Preserve sequential SDK reads across small client requests.
     current: Option<(u32, u32, u32, Record)>,
-    page_key: Option<(u32, u32, u32)>,
+    page_key: Option<CacheKey>,
+    cleanup: gc::Cursor,
     catalogue: Catalogue,
 }
 
@@ -136,8 +149,11 @@ impl<'a, B: Backend> Store<'a, B> {
             .ok_or(Error::NoSpace)?;
         let hint_bytes = extra.len().min(2048) / 32 * 32;
         let hints = &mut extra[..hint_bytes];
-        let (root, work) = memory.split_at_mut(4096);
-        let (scratch, buffer) = work.split_at_mut(2048);
+        // The size check above covers all three arrays. Keeping their lengths
+        // static also avoids repeating bounds checks on fixed root offsets.
+        let (root, work) = memory.split_first_chunk_mut::<ROOT_LEN>().unwrap();
+        let (scratch, buffer) = work.split_first_chunk_mut::<WORK_BYTES>().unwrap();
+        let buffer = buffer.first_chunk_mut::<WORK_BYTES>().unwrap();
         let mut store = Self {
             backend,
             root,
@@ -147,6 +163,7 @@ impl<'a, B: Backend> Store<'a, B> {
             upload: Upload::default(),
             current: None,
             page_key: None,
+            cleanup: gc::Cursor::default(),
             catalogue: Catalogue::New,
         };
         store.reload()?;
@@ -163,11 +180,16 @@ impl<'a, B: Backend> Store<'a, B> {
         self.hints.fill(0);
         self.current = None;
         self.page_key = None;
+        self.cleanup = gc::Cursor::default();
         self.upload = Upload::default();
         self.root.fill(0);
         let n = self.backend.load(self.root)?;
         // A missing root after a failed save must never reset live IDs to one.
         if n == 0 && fresh {
+            // Confirm the backend's empty-slot result before assigning IDs.
+            if self.backend.load(self.root)? != 0 {
+                return Err(Error::Corrupt);
+            }
             self.root[..4].copy_from_slice(MAGIC);
             put(self.root, NEXT_ID, 1);
             put(self.root, NEXT_SERIAL, 1);
@@ -187,6 +209,9 @@ impl<'a, B: Backend> Store<'a, B> {
             let at = slot(i);
             let doc = Header::read(self.root, at);
             doc.validate()?;
+            if self.root[at + DOC_FLAGS] & OVERLAY == OVERLAY {
+                return Err(Error::Corrupt);
+            }
             Progress::read(self.root, at)
                 .validate(doc.meta.len)
                 .map_err(|_| Error::Corrupt)?;
@@ -204,14 +229,43 @@ impl<'a, B: Backend> Store<'a, B> {
     /// speculative root if a save fails, even if the failure occurred after publication.
     fn persist(&mut self) -> Result<()> {
         self.ensure_valid()?;
-        let hash = digest(&self.root[..CHECK]);
-        self.root[CHECK..ROOT_LEN].copy_from_slice(&hash);
-        if let Err(e) = self.backend.save(&self.root[..ROOT_LEN]) {
+        if let Err(e) = self.write_catalogue() {
             self.reload()?;
+            self.reclaim_inactive_overlays();
+            // A new marker can take the last directory entry needed by the
+            // temporary catalogue. Retry without it only if publication failed.
+            if self.catalogue == Catalogue::Stored && self.root[HAS_MARKER] == 0 {
+                let _ = self.backend.delete(MARKER);
+                self.catalogue = Catalogue::DeferMarker;
+            }
             return Err(e);
         }
         self.catalogue = Catalogue::Stored;
         Ok(())
+    }
+
+    fn write_catalogue(&mut self) -> Result<()> {
+        // The first save only reserves an upload ID. Wait for that journal
+        // to exist before creating any files, so an interrupted first save
+        // cannot leave an orphan marker. Legacy roots migrate on first write.
+        if self.is_empty() && word(self.root, PENDING) == 0 && self.root[PHASE] == 0 {
+            self.backend.delete(MARKER)?;
+            self.root[HAS_MARKER] = 0;
+        } else if self.catalogue == Catalogue::Stored
+            && self.root[HAS_MARKER] == 0
+            && self.root[PHASE] == 0
+        {
+            // Presence alone is enough. Never spend the last data block on
+            // migration. A full directory may still need room for a new entry.
+            match self.backend.write(MARKER, &[], false) {
+                Ok(()) => self.root[HAS_MARKER] = 1,
+                Err(Error::NoSpace) => {} // Retry after cleanup on a later save.
+                Err(error) => return Err(error),
+            }
+        }
+        let hash = digest(&self.root[..CHECK]);
+        self.root[CHECK..ROOT_LEN].copy_from_slice(&hash);
+        self.backend.save(self.root)
     }
 
     fn ensure_valid(&self) -> Result<()> {
@@ -258,6 +312,10 @@ impl<'a, B: Backend> Store<'a, B> {
         Ok(self.header(id)?.meta)
     }
 
+    pub fn title_hash(&self, id: u32) -> Result<[u8; 32]> {
+        Ok(self.header(id)?.title_hash)
+    }
+
     fn checked(&self, id: u32, version: u32) -> Result<Header> {
         let doc = self.header(id)?;
         if doc.meta.version != version {
@@ -297,6 +355,20 @@ impl<'a, B: Backend> Store<'a, B> {
 
     pub fn reading_state(&self, id: u32) -> Result<ReadingState> {
         Ok(ReadingState::read(self.root, self.locate(id)?))
+    }
+
+    /// Old FMR3 documents default to plain text. The display mode is independent
+    /// of the document title, revision, content hash and bookmarks.
+    pub fn markdown(&self, id: u32) -> Result<bool> {
+        Ok(self.root[self.locate(id)? + DOC_FLAGS] & MARKDOWN != 0)
+    }
+
+    pub fn set_markdown(&mut self, id: u32, enabled: bool) -> Result<()> {
+        let at = self.locate(id)?;
+        if change_markdown(self.root, at, enabled) {
+            self.persist()?;
+        }
+        Ok(())
     }
 
     pub fn save_progress(&mut self, id: u32, progress: &Progress) -> Result<()> {

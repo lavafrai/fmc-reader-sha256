@@ -19,6 +19,7 @@ fn translations_fit_next_to_icons_and_inside_buttons() {
             BOOKMARK_LIMIT,
             NO_TEXT,
             BOOKMARKS,
+            SEARCH,
             GO_TO_START,
             DOCUMENT_INFO,
             DELETE,
@@ -35,8 +36,11 @@ fn translations_fit_next_to_icons_and_inside_buttons() {
             (DISCARD, 150),
             (ALLOW, 180),
             (RETRY, 180),
+            (RESUME, 180),
             (BACK, 135),
             (REMOVE, 153),
+            (CANCEL, 136),
+            (READ, 136),
         ] {
             check(label, 24, width - 24);
         }
@@ -51,5 +55,14 @@ fn translations_fit_next_to_icons_and_inside_buttons() {
         for note in [CANNOT_UNDO, KEEP_BOOKMARKS] {
             check(&format!("{note}FFFFFFFF"), 20, 380);
         }
+        for label in [PATCH_LIMIT, TASK_FAILED, PENDING_UPDATE, DAMAGED_EDITS] {
+            check(label, 28, 362);
+        }
+        for help in [MERGE_ON_PC, RESUME_ON_PC, EXPORT_BASE] {
+            check(help, 22, 407);
+        }
+        check(PARTIAL_LIST, 26, 310);
+        check(&format!("{GET_DOCUMENT}{}{BASE_OUTPUT}", u32::MAX), 18, 436);
+        check(LIBRARY_ERROR, 24, 436);
     });
 }

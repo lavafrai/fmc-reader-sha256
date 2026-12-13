@@ -2,6 +2,7 @@
 //! document prefetch. The loader owns both buffers and the clock overlay.
 
 mod dvfs;
+mod storage;
 mod timing;
 
 use cmf_wp2_app::{
@@ -9,7 +10,7 @@ use cmf_wp2_app::{
     memory::Memory,
 };
 use core::mem::MaybeUninit;
-use document_store::{Sdk, Store};
+use document_store::Store;
 use document_sync::Server;
 use fmc_reader::locale;
 use fmc_reader::reader::{Failure, Input, LINE_SLOTS, Reader, Screen, WORK_BYTES, surface};
@@ -17,6 +18,7 @@ use reader_core::{Slot, Step};
 use reader_text::{CachedLine, Engine, GlyphCache, Paged, Q16, ReadAt};
 
 use crate::nand::NandFont;
+use storage::Storage;
 use timing::{Timed, Timing};
 
 const KIB: usize = 1024;
@@ -30,7 +32,9 @@ const SCRATCH: usize = 3 * KIB;
 
 // Borrowed for one invocation. Keep large objects off the 8 KiB stack.
 struct Session<'a> {
-    index: [u32; 1024],
+    // Reserve room for the Markdown cursor and per-row decorations within
+    // the same arena. A rich checkpoint occupies four words.
+    index: [u32; 704],
     slots: MaybeUninit<[Slot<'a>; LINE_SLOTS]>,
     reader: MaybeUninit<Reader<'a>>,
 }
@@ -111,8 +115,12 @@ pub fn run(api: &'static Api) -> i32 {
     } else {
         256
     };
-    let mut paged = Paged::new(&mut font, page).unwrap();
-    let cache = GlyphCache::new(glyphs, entries).unwrap();
+    let Ok(mut paged) = Paged::new(&mut font, page) else {
+        return -12;
+    };
+    let Ok(cache) = GlyphCache::new(glyphs, entries) else {
+        return -12;
+    };
     let Ok(mut engine) = Engine::open(1, &mut paged, cache, scratch) else {
         return if limited { -5 } else { -22 };
     };
@@ -140,11 +148,13 @@ fn start<'a>(
 ) -> i32 {
     let (data, rest) = memory.split_at_mut(STORE);
     let (sync, work) = rest.split_at_mut(document_sync::WORK_BYTES);
-    let mut store = match Store::open(Timed(Sdk(api), api), data) {
+    let mut store = match Storage::open(api).and_then(|io| Store::open(io, data)) {
         Ok(store) => store,
-        Err(_) => return notice(api, display, engine, work, locale::STORAGE_ERROR),
+        Err(_) => return notice(api, display, engine, work, locale::LIBRARY_ERROR),
     };
-    let mut server = Server::new(sync).unwrap();
+    let Some(mut server) = Server::new(sync) else {
+        return -12;
+    };
     let Ok(reader) = session.open(work) else {
         return -12;
     };
@@ -186,7 +196,7 @@ fn render_notice(display: &mut Display, label: &CachedLine) -> Result<(), Displa
     frame.present()
 }
 
-type Library<'a> = Store<'a, Timed<Sdk>>;
+type Library<'a> = Store<'a, Storage>;
 
 fn messages(api: &Api, server: &mut Server, store: &mut Library, reader: &mut Reader) {
     let mut message = [0; 128];
@@ -204,7 +214,7 @@ fn messages(api: &Api, server: &mut Server, store: &mut Library, reader: &mut Re
             }
         } else if let Some(bytes) = api.recv(&mut message) {
             if reader.screen() == Screen::Library {
-                server.receive(store, bytes, api.now());
+                server.receive_with_history(store, bytes, api.now(), reader.history());
                 server.handled(api.now());
                 if server.progress().is_some_and(|p| p.committed) {
                     reader.sync_progress(server, api.now());
@@ -232,12 +242,20 @@ fn events(
     let mut last = api.now();
     let mut last_frame = last.wrapping_sub(16);
     let mut timeout = 0;
+    let mut pulse: Option<u32> = None;
     let mut touch = None;
     let mut release = None;
     let mut timing = Timing::default();
     let mut boost = dvfs::scroll_boost(api);
     loop {
+        if let Some(t) = pulse {
+            timeout = timeout.min(20u32.saturating_sub(api.now().wrapping_sub(t)));
+        }
         let mut event = api.event(boost.timeout(timeout));
+        if pulse.is_some_and(|t| api.now().wrapping_sub(t) >= 20) {
+            api.vibrate(0, 0);
+            pulse = None;
+        }
         let now = api.now();
         timing.start();
         if !reader.moving() {
@@ -250,10 +268,14 @@ fn events(
                 break;
             };
             if matches!(e.kind, BUTTON | PAUSE | RESUME | CROWN | TOUCH_DOWN) {
+                reader.key_preview(None);
                 touch = None;
                 release = None;
             }
             if matches!(e.kind, BUTTON | PAUSE) {
+                if pulse.take().is_some() {
+                    api.vibrate(0, 0);
+                }
                 // Release before saving progress or returning to the loader.
                 boost.stop();
             }
@@ -265,11 +287,17 @@ fn events(
                     // for the target but wait for a completed tap. A back
                     // swipe delivers BUTTON and must never confirm an action.
                     if reader.accepts_touch(e.x, e.y, now) {
+                        if reader.key_preview(Some((e.x, e.y))) && cfg!(feature = "haptic") {
+                            api.vibrate(250, 31);
+                            pulse = Some(now);
+                        }
                         touch = Some((
                             e.x,
                             e.y,
                             now,
                             reader.screen(),
+                            reader.ready(),
+                            reader.moving(),
                             reader.confirming_disconnect(),
                             server.pending(),
                             server.active(),
@@ -278,10 +306,28 @@ fn events(
                     None
                 }
                 TOUCH_UP => {
-                    if touch.is_some() {
-                        release = Some(now);
+                    reader.key_preview(None);
+                    if let Some((x, y, down, screen, _, _, disconnecting, ..)) = touch
+                        && !screen.accepts_release(
+                            disconnecting,
+                            (x, y),
+                            (e.x, e.y),
+                            now.wrapping_sub(down),
+                        )
+                    {
+                        touch = None;
                     }
-                    None
+                    if let Some((x, y, _, Screen::Keyboard, ..)) = touch
+                        && reader.screen() == Screen::Keyboard
+                    {
+                        touch = None;
+                        Some(Input::Tap(x, y))
+                    } else {
+                        if touch.is_some() {
+                            release = Some(now);
+                        }
+                        None
+                    }
                 }
                 PAUSE => Some(Input::Pause),
                 RESUME => {
@@ -318,8 +364,12 @@ fn events(
         let after_io = api.now();
         if release.is_some_and(|up| after_io.wrapping_sub(up) >= 45) {
             release = None;
-            if let Some((x, y, down, screen, disconnecting, pending, active)) = touch.take()
+            if let Some((x, y, down, screen, ready, moving, disconnecting, pending, active)) = touch.take()
                 && after_io.wrapping_sub(down) < 1300
+                // A loading button can turn into a different action within
+                // the same screen. Do not apply a tap to newly visible text.
+                && (!matches!(screen, Screen::Reading | Screen::Results) || ready == reader.ready())
+                && (screen != Screen::Reading || !moving || reader.moving())
                 && disconnecting == reader.confirming_disconnect()
                 && (screen, pending, active) == (reader.screen(), server.pending(), server.active())
             {
@@ -392,13 +442,19 @@ fn events(
         }
         // Only spend idle time on off-screen rows. Return to the event
         // queue between them, and never compete with BLE for NAND.
+        // Deferred reclamation runs one page at a time between input polls.
+        let cleaning = reader.screen() == Screen::Library
+            && !server.active()
+            && server.pending().is_none()
+            && !reader.needs_frame()
+            && matches!(store.gc_step(), Ok(false));
         let warming = !server.active()
             && server.pending().is_none()
             && server.outgoing().is_none()
             && !reader.needs_frame()
             && !reader.moving()
             && reader.warm_list(store, engine);
-        timeout = if server.outgoing().is_some() || reader.pending() || warming {
+        timeout = if server.outgoing().is_some() || reader.pending() || warming || cleaning {
             1
         } else if reader.moving() {
             let elapsed = api.now().wrapping_sub(last_frame);

@@ -3,14 +3,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use btleplug::api::{
-    Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, ValueNotification,
-    WriteType,
+    Central, CharPropFlags, Characteristic, Manager as _, Peripheral as _, ScanFilter,
+    ValueNotification, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use futures_util::{StreamExt, stream::BoxStream};
 use tokio::runtime::Runtime;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use uuid::{Uuid, uuid};
+#[cfg(windows)]
+use windows::Devices::Bluetooth::{BluetoothLEDevice, GenericAttributeProfile::GattSession};
 
 use super::{Transport, from_hex, link};
 
@@ -19,7 +21,13 @@ const NOTIFY: Uuid = uuid!("0000fff1-0000-1000-8000-00805f9b34fb");
 const SHELL: Uuid = uuid!("77d4ff01-2fe2-2334-0d35-9ccd078f529c");
 const SHELL_NOTIFY: Uuid = uuid!("77d4ff02-2fe2-2334-0d35-9ccd078f529c");
 const DATA: Uuid = uuid!("02f00000-0000-0000-0000-00000000ffe2");
+// SDK ABI 1.4 drops a fifth outstanding message without an ACK.
 const WINDOW: usize = 4;
+const MAX_FRAME: usize = 155; // 11-byte SDK header + 144-byte padded payload
+const ATT_HEADER: usize = 3;
+const INITIAL_BACKOFF: Duration = Duration::from_millis(25);
+const MAX_BACKOFF: Duration = Duration::from_millis(500);
+const SEND_WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(250);
 const LINK_WAIT: Duration = Duration::from_secs(8);
 
@@ -80,6 +88,7 @@ pub struct Ble {
 
 impl Ble {
     pub fn connect(id: Option<&str>) -> Result<Self> {
+        let window = requested_window(std::env::var("READER_BLE_WINDOW").ok().as_deref())?;
         let runtime = Runtime::new()?;
         let mut devices = runtime.block_on(discover())?;
         if let Some(id) = id {
@@ -95,7 +104,7 @@ impl Ble {
         }
         let device = devices.remove(0);
         let channel = runtime.block_on(async {
-            timeout(Duration::from_secs(40), Channel::connect(device)).await?
+            timeout(Duration::from_secs(40), Channel::connect(device, window)).await?
         })?;
         Ok(Self { channel, runtime })
     }
@@ -112,7 +121,14 @@ impl Drop for Ble {
 
 impl Transport for Ble {
     fn send(&mut self, messages: &[Vec<u8>]) -> Result<()> {
-        self.runtime.block_on(self.channel.send(messages))
+        // ACKs are FIFO and unnumbered. Do not send another command (even
+        // CLOSE) if a failed transfer could have left a response in flight.
+        ensure!(self.channel.slot != 0xff, "Reconnect to the SDK channel");
+        let result = self.runtime.block_on(self.channel.send(messages));
+        if result.is_err() {
+            self.channel.slot = 0xff;
+        }
+        result
     }
 
     fn receive(&mut self, wait: Duration) -> Result<Option<Vec<u8>>> {
@@ -128,10 +144,14 @@ struct Channel {
     frames: link::Frames,
     events: VecDeque<Vec<u8>>,
     slot: u8,
+    window: usize,
+    quiet: u8,
+    #[cfg(windows)]
+    session: Option<GattSession>,
 }
 
 impl Channel {
-    async fn connect(device: Device) -> Result<Self> {
+    async fn connect(device: Device, window: usize) -> Result<Self> {
         let watch = &device.peripheral;
         if !watch.is_connected().await? {
             watch.connect().await?;
@@ -159,14 +179,32 @@ impl Channel {
             }
         }
 
+        let command = find(COMMAND)?.clone();
+        #[cfg(windows)]
+        let session = if window != 0
+            && command
+                .properties
+                .contains(CharPropFlags::WRITE_WITHOUT_RESPONSE)
+        {
+            timeout(Duration::from_secs(2), gatt_session(watch))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
         let mut channel = Self {
-            command: find(COMMAND)?.clone(),
+            command,
             device,
             stream,
             key: key.context("The watch did not open an SDK channel")?,
             frames: link::Frames::default(),
             events: VecDeque::new(),
             slot: 0xff,
+            window,
+            quiet: 0,
+            #[cfg(windows)]
+            session,
         };
         channel.write(link::PING, &[0]).await?;
         let state = timeout(LINK_WAIT, channel.wait_for(link::STATE))
@@ -182,12 +220,16 @@ impl Channel {
 
     async fn write(&self, command: u16, data: &[u8]) -> Result<()> {
         let frame = link::encode(&self.key, command, data);
-        // btleplug 0.11 has no portable MTU query. WithResponse lets the OS
-        // perform an ATT long write if the complete SDK frame exceeds MTU-3.
-        let write = self
-            .device
-            .peripheral
-            .write(&self.command, &frame, WriteType::WithResponse);
+        #[cfg(windows)]
+        let mtu = self.session.as_ref().and_then(|s| s.MaxPduSize().ok());
+        #[cfg(not(windows))]
+        let mtu = None;
+        let kind = if command == link::MESSAGE && self.quiet == 0 {
+            write_type(self.window, self.command.properties, mtu, frame.len())
+        } else {
+            WriteType::WithResponse
+        };
+        let write = self.device.peripheral.write(&self.command, &frame, kind);
         timeout(LINK_WAIT, write)
             .await
             .context("Bluetooth write timed out")??;
@@ -219,38 +261,40 @@ impl Channel {
     }
 
     async fn send(&mut self, messages: &[Vec<u8>]) -> Result<()> {
-        for window in messages.chunks(WINDOW) {
-            let mut unsent = window.iter().collect::<Vec<_>>();
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let mut delay = Duration::from_millis(25);
-            while !unsent.is_empty() {
-                for msg in &unsent {
-                    let mut data = vec![self.slot];
-                    data.extend_from_slice(msg);
-                    self.write(link::MESSAGE, &data).await?;
-                }
-
-                let mut retry = Vec::new();
-                for msg in unsent {
-                    let ack = timeout(LINK_WAIT, self.wait_for(link::ACK))
-                        .await
-                        .context("SDK acknowledgement lost. Re-run the command to resume")??;
-                    match ack.first() {
-                        Some(0) => {}
-                        Some(7) => bail!("Reader is no longer running"),
-                        Some(8 | 9) => retry.push(msg), // FULL or PAUSED
-                        _ => bail!("Watch rejected a channel message"),
-                    }
-                }
-                unsent = retry;
-                if !unsent.is_empty() {
-                    ensure!(Instant::now() < deadline, "Reader is paused or its inbox is full");
+        let mut queue = Outbox::new(messages);
+        let mut data = Vec::with_capacity(document_sync::PACKET + 1);
+        data.push(self.slot);
+        let deadline = Instant::now() + SEND_WAIT;
+        loop {
+            let limit = if self.quiet == 0 {
+                self.window.max(1)
+            } else {
+                1
+            };
+            while let Some((msg, delay)) = queue.next(limit) {
+                if !delay.is_zero() {
+                    ensure!(
+                        Instant::now() + delay <= deadline,
+                        "Reader is paused or its inbox is full"
+                    );
                     sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_millis(500));
                 }
+                data.truncate(1);
+                data.extend_from_slice(msg);
+                self.write(link::MESSAGE, &data).await?;
             }
+            if queue.flight.is_empty() {
+                return Ok(());
+            }
+            let ack = timeout(LINK_WAIT, self.wait_for(link::ACK))
+                .await
+                .context("SDK acknowledgement lost. Re-run the command to resume")??;
+            self.quiet = if queue.accept(&ack)? {
+                self.quiet.saturating_sub(1)
+            } else {
+                32 // Like the SDK, use a single outstanding write after a refusal.
+            };
         }
-        Ok(())
     }
 
     async fn receive(&mut self, wait: Duration) -> Result<Option<Vec<u8>>> {
@@ -268,6 +312,91 @@ impl Channel {
             }
         }
         Ok(None)
+    }
+}
+
+fn requested_window(value: Option<&str>) -> Result<usize> {
+    match value {
+        None | Some("4") => Ok(WINDOW),
+        Some("2") => Ok(2),
+        Some("1") => Ok(1),
+        Some("0") => Ok(0),
+        _ => bail!("READER_BLE_WINDOW must be 0 (WithResponse), 1, 2 or 4"),
+    }
+}
+
+// btleplug 0.11 doesn't expose the negotiated MTU. Keep the WinRT session to
+// query it before each write. Other platforms use ATT writes with a response.
+#[cfg(windows)]
+async fn gatt_session(watch: &Peripheral) -> Result<GattSession> {
+    let device = BluetoothLEDevice::FromBluetoothAddressAsync(watch.address().into())?.await?;
+    Ok(GattSession::FromDeviceIdAsync(&device.BluetoothDeviceId()?)?.await?)
+}
+
+fn write_type(window: usize, flags: CharPropFlags, mtu: Option<u16>, len: usize) -> WriteType {
+    // Never split an SDK frame across write commands. WithResponse allows
+    // the OS to do a long write when a complete frame won't fit.
+    if window > 0
+        && flags.contains(CharPropFlags::WRITE_WITHOUT_RESPONSE)
+        && usize::from(mtu.unwrap_or(0)).saturating_sub(ATT_HEADER) >= MAX_FRAME.max(len)
+    {
+        WriteType::WithoutResponse
+    } else {
+        WriteType::WithResponse
+    }
+}
+
+/// Reader fragments carry part numbers. A late retry can safely arrive after
+/// its successors, so only retry rejected packets, never an entire window.
+struct Outbox<'a> {
+    unsent: std::slice::Iter<'a, Vec<u8>>,
+    flight: VecDeque<&'a [u8]>,
+    retry: VecDeque<&'a [u8]>,
+    delay: Duration,
+}
+
+impl<'a> Outbox<'a> {
+    fn new(messages: &'a [Vec<u8>]) -> Self {
+        Self {
+            unsent: messages.iter(),
+            flight: VecDeque::with_capacity(WINDOW),
+            retry: VecDeque::new(),
+            delay: INITIAL_BACKOFF,
+        }
+    }
+
+    fn next(&mut self, limit: usize) -> Option<(&'a [u8], Duration)> {
+        if self.flight.len() >= limit.min(WINDOW) {
+            return None;
+        }
+        let (msg, delay) = if let Some(msg) = self.retry.pop_front() {
+            let delay = self.delay;
+            self.delay = (delay * 2).min(MAX_BACKOFF);
+            (msg, delay)
+        } else {
+            (self.unsent.next()?.as_slice(), Duration::ZERO)
+        };
+        self.flight.push_back(msg);
+        Some((msg, delay))
+    }
+
+    fn accept(&mut self, ack: &[u8]) -> Result<bool> {
+        let msg = self
+            .flight
+            .pop_front()
+            .context("Unexpected SDK acknowledgement")?;
+        match ack.first() {
+            Some(0) => {
+                self.delay = INITIAL_BACKOFF;
+                Ok(true)
+            }
+            Some(8 | 9) => {
+                self.retry.push_back(msg); // FULL or PAUSED
+                Ok(false)
+            }
+            Some(7) => bail!("Reader is no longer running"),
+            _ => bail!("Watch rejected a channel message"),
+        }
     }
 }
 
@@ -297,3 +426,7 @@ async fn open_channel(
     }
     bail!("Invalid SDK session response")
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/ble.rs"]
+mod tests;
