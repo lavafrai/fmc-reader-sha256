@@ -1,0 +1,31 @@
+# Cargo builds, watch packages and local tools
+target/
+*.wp2app
+*.elf
+*.rgb565
+*.log
+__pycache__/
+.venv/
+
+# Local reports, profiling programs and demo documents
+/docs/
+/examples/
+/crates/*/examples/
+/samples/
+
+# Local documents, device selection and firmware fonts
+/.local/
+/books/
+watch.txt
+*.font
+.env
+.env.local
+
+# Editor and OS files
+/.claude/
+/.idea/
+/.vscode/
+*.swp
+*.tmp
+.DS_Store
+Thumbs.db

@@ -1,0 +1,2 @@
+# Keep UTF-8 byte lengths and test vectors stable across platforms.
+* text=auto eol=lf

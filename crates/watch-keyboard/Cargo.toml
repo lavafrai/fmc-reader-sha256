@@ -1,0 +1,6 @@
+[package]
+name = "watch-keyboard"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Allocation-free input and key geometry for round watch displays"

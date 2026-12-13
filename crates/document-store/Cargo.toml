@@ -1,0 +1,12 @@
+[package]
+name = "document-store"
+version = "0.3.0"
+edition = "2024"
+publish = false
+
+[features]
+std = []
+
+[dependencies]
+reader-text = { path = "../reader-text" }
+sha2 = { version = "0.10.9", default-features = false }

@@ -1,0 +1,11 @@
+[package]
+name = "reader-core"
+version = "0.3.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+reader-text = { path = "../reader-text" }
+reader-layout = { path = "../reader-layout" }
+[dev-dependencies]
+reader-text = { path = "../reader-text", features = ["missing-glyph-box"] }
