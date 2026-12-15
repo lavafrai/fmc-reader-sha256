@@ -72,7 +72,7 @@ jobs:
           persist-credentials: false
       - name: Set up watch tools
         run: |
-          rustup show active-toolchain
+          rustup toolchain install
           python3 -m venv "$RUNNER_TEMP/tools"
           "$RUNNER_TEMP/tools/bin/pip" install uv==0.13.1 rust-just==1.59.0
           echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
@@ -117,8 +117,10 @@ jobs:
           node-version: '24'
       - name: Set up Rust and Android targets
         run: |
-          rustup target add aarch64-linux-android x86_64-linux-android wasm32-unknown-unknown
-          sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;30.0.16248370'
+          rustup toolchain install --target aarch64-linux-android,x86_64-linux-android,wasm32-unknown-unknown
+          if [[ ! -d "$ANDROID_HOME/ndk/30.0.16248370" || ! -d "$ANDROID_HOME/platforms/android-37.0" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'ndk;30.0.16248370'
+          fi
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
       - name: Build clients and test the protocol
         run: |
@@ -171,11 +173,18 @@ jobs:
             --label "org.opencontainers.image.revision=${{ needs.version.outputs.commit }}" -t "$image:$VERSION" web
           docker run -d --rm -p 127.0.0.1:8080:80 --name reader "$image:$VERSION"
           trap 'docker stop reader' EXIT
-          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/ | cmp - web/site/index.html
+          curl -fsS --retry 5 --retry-all-errors http://127.0.0.1:8080/ -o index.html
+          cmp index.html web/site/index.html
           curl -fsSI http://127.0.0.1:8080/fmc_reader_bridge.wasm | grep -i 'content-type: application/wasm'
           tar -czf "release/fmc-reader-$VERSION-web.tar.gz" -C web/site .
-      - name: Install Android signing tools
-        run: sdkmanager 'build-tools;37.0.0'
+      - name: Check APK alignment
+        run: |
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          if [[ ! -x "$tools/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;37.0.0'
+          fi
+          "$tools/zipalign" -c -P 16 4 unsigned.apk
+          echo "$tools" >> "$GITHUB_PATH"
       - name: Sign release APK
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
@@ -183,8 +192,6 @@ jobs:
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          tools="$ANDROID_HOME/build-tools/37.0.0"
-          "$tools/zipalign" -c -P 16 4 unsigned.apk
           if [[ "$PUBLISH" == false && -z "$KEYSTORE_B64" ]]; then
             echo "::warning::No keystore configured. Dry run only."
             mv unsigned.apk "release/fmc-reader-$VERSION-unsigned.apk"
@@ -196,9 +203,9 @@ jobs:
           trap 'rm -f "$keystore"' EXIT
           printf %s "$KEYSTORE_B64" | base64 --decode > "$keystore"
           apk="release/fmc-reader-$VERSION.apk"
-          "$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$KEY_ALIAS" \
+          apksigner sign --ks "$keystore" --ks-key-alias "$KEY_ALIAS" \
             --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --v4-signing-enabled false --out "$apk" unsigned.apk
-          "$tools/apksigner" verify --verbose --print-certs "$apk"
+          apksigner verify --verbose --print-certs "$apk"
       - name: Hash release assets
         working-directory: release
         run: sha256sum ./*.apk ./*.tar.gz ./*.wp2app > SHA256SUMS
