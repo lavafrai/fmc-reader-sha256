@@ -1,0 +1,26 @@
+[versions]
+kotlin = "2.4.20"
+agp = "9.3.1"
+compose = "1.12.1"
+material = "1.12.0-alpha03"
+coroutines = "1.11.0"
+activity = "1.13.0"
+compileSdk = "37"
+minSdk = "31"
+
+[plugins]
+multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
+androidLibrary = { id = "com.android.kotlin.multiplatform.library", version.ref = "agp" }
+androidApplication = { id = "com.android.application", version.ref = "agp" }
+compose = { id = "org.jetbrains.compose", version.ref = "compose" }
+composeCompiler = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
+
+[libraries]
+coroutines = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
+coroutinesTest = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
+material3 = { module = "org.jetbrains.compose.material3:material3", version.ref = "material" }
+foundation = { module = "org.jetbrains.compose.foundation:foundation", version.ref = "compose" }
+runtime = { module = "org.jetbrains.compose.runtime:runtime", version.ref = "compose" }
+backhandler = { module = "org.jetbrains.compose.ui:ui-backhandler", version.ref = "compose" }
+activity = { module = "androidx.activity:activity-compose", version.ref = "activity" }
+viewModel = { module = "androidx.lifecycle:lifecycle-viewmodel", version = "2.11.0" }

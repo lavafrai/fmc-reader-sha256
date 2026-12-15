@@ -34,6 +34,67 @@ fn create(tx: u64, length: u32, hash: [u8; 32], title: &str) -> Vec<u8> {
 
 #[test]
 #[ignore = "requires SANS32_FONT"]
+fn receipt_expires_in_a_live_session_and_delete_clears_it_immediately() {
+    run_reader(|engine, mut reader, mut server| {
+        let mut data = [0; 10240];
+        let mut store = Store::open(Ram::default(), &mut data).unwrap();
+        send(&mut server, &mut store, 0, op::HELLO, &[]);
+        server.approve(true);
+        let idle = frame(&mut reader, &mut store, &server, engine, "connected");
+
+        let now = u32::MAX - 2000;
+        send(
+            &mut server,
+            &mut store,
+            1,
+            op::BEGIN,
+            &create(1, 0, digest(b""), "First"),
+        );
+        send(&mut server, &mut store, 2, op::COMMIT, &[]);
+        reader.sync_progress(&server, now);
+        assert!(idle != frame(&mut reader, &mut store, &server, engine, "saved-active"));
+        send(&mut server, &mut store, 3, op::INFO, &[]);
+        reader.sync_progress(&server, now.wrapping_add(2999));
+        reader
+            .turn_time(&mut store, 2999, now.wrapping_add(2999))
+            .unwrap();
+        assert!(reader.showing_receipt());
+        reader
+            .turn_time(&mut store, 1, now.wrapping_add(3000))
+            .unwrap();
+        assert!(reader.needs_frame());
+        send(&mut server, &mut store, 4, op::INFO, &[]);
+        reader.sync_progress(&server, now.wrapping_add(3001));
+        assert!(!reader.showing_receipt());
+        assert!(idle == frame(&mut reader, &mut store, &server, engine, "saved-expired"));
+
+        send(
+            &mut server,
+            &mut store,
+            5,
+            op::BEGIN,
+            &create(2, 0, digest(b""), "Second"),
+        );
+        reader.sync_progress(&server, 2000);
+        send(&mut server, &mut store, 6, op::COMMIT, &[]);
+        reader.sync_progress(&server, 2100);
+        assert!(reader.showing_receipt());
+        let mut delete = 2u32.to_le_bytes().to_vec();
+        delete.extend(digest(b""));
+        delete.extend([0; 34]); // No overlay, plain text.
+        delete.extend(digest(b"Second"));
+        send(&mut server, &mut store, 7, op::DELETE, &delete);
+        reader.sync_progress(&server, 2200);
+        assert!(!reader.showing_receipt());
+        assert!(idle == frame(&mut reader, &mut store, &server, engine, "deleted-active"));
+        send(&mut server, &mut store, 8, op::CLOSE, &[]);
+        reader.sync_progress(&server, 2300);
+        assert!(!reader.showing_receipt());
+    });
+}
+
+#[test]
+#[ignore = "requires SANS32_FONT"]
 fn transfer_redraws_on_progress_and_only_confirms_a_committed_book() {
     run_reader(|engine, mut reader, mut server| {
         let mut data = [0; 10240];

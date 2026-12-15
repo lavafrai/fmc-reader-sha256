@@ -7,7 +7,7 @@ const RECEIPT_MS: u32 = 3000;
 /// A byte counter includes reused blocks. Throughput only counts new payload.
 #[derive(Default)]
 pub(super) struct TransferMeter {
-    pub progress: Option<TransferProgress>,
+    progress: Option<TransferProgress>,
     pub saved_at: Option<u32>,
     pub bytes_per_second: u32,
     pub waiting: bool,
@@ -16,12 +16,18 @@ pub(super) struct TransferMeter {
 }
 
 impl TransferMeter {
+    // Keep the last sample for deduplication after the receipt expires.
+    // A heartbeat must not restart its timer.
+    pub fn visible(&self) -> Option<TransferProgress> {
+        self.progress
+            .filter(|p| !p.committed || self.saved_at.is_some())
+    }
+
     pub fn update(&mut self, next: Option<TransferProgress>, now: u32) -> bool {
         if next == self.progress {
             return false;
         }
         let Some(next) = next else {
-            // Keep the receipt on the library screen across the CLI's immediate CLOSE.
             self.progress = None;
             self.waiting = false;
             return true;

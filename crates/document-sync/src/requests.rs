@@ -130,17 +130,26 @@ impl Transfer {
         {
             return Err(Error::Busy);
         }
+        // A subsequent edit supersedes an earlier transfer receipt. Metadata
+        // checks and idle heartbeats after COMMIT leave it intact.
+        if matches!(op, op::DELETE | op::RENAME | op::SET_FORMAT | op::DISCARD_DAMAGED_EDITS) {
+            self.progress = None;
+        }
         match op {
-            op::INFO if used == 0 => Ok(words(
-                data,
-                &[
-                    store.len() as u32,
-                    MAX_DOCS as u32,
-                    TITLE_MAX as u32,
-                    MAX_BLOCK as u32,
-                    BATCH as u32,
-                ],
-            )),
+            op::INFO if used == 0 => {
+                // An idle heartbeat ends a run of reads. Leave any staged write alone.
+                self.progress = self.progress.filter(|p| p.direction != Direction::Download);
+                Ok(words(
+                    data,
+                    &[
+                        store.try_len()? as u32,
+                        MAX_DOCS as u32,
+                        TITLE_MAX as u32,
+                        MAX_BLOCK as u32,
+                        BATCH as u32,
+                    ],
+                ))
+            }
             op::LIST | op::META if used == 4 => {
                 let key = word(input);
                 let meta = if op == op::LIST {

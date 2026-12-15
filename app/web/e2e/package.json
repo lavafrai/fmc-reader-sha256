@@ -1,0 +1,7 @@
+{
+  "name": "reader-browser-tests",
+  "private": true,
+  "scripts": { "test": "node --test reader.test.cjs" },
+  "engines": { "node": ">=22.15" },
+  "devDependencies": { "playwright": "1.62.1" }
+}

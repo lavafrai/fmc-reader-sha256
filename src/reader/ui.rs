@@ -1124,10 +1124,11 @@ impl<R: ReadAt> Canvas<'_, '_, '_, '_, R> {
     }
 
     fn sync(&mut self, meter: &TransferMeter, confirming: bool) -> Result<()> {
+        let progress = meter.visible();
         let mut status = Caption::<80>::new();
         let mut tenths = 0;
         let mut received = false;
-        if let Some(p) = meter.progress {
+        if let Some(p) = progress {
             received = p.direction == Direction::Upload && p.bytes == p.total;
             if p.committed {
                 status.add(locale::SAVED);
@@ -1161,7 +1162,7 @@ impl<R: ReadAt> Canvas<'_, '_, '_, '_, R> {
                 CORAL,
             );
         }
-        if let Some(p) = meter.progress {
+        if let Some(p) = progress {
             if p.committed {
                 self.center(status.text(), 180, 32, LIME)?;
             } else if received {
@@ -1313,6 +1314,9 @@ impl Reader<'_> {
             surface,
             engine,
         };
+        if store.try_len().is_err() {
+            return c.center(locale::LIBRARY_ERROR, 233, 24, CORAL);
+        }
         if let Some(code) = server.pending() {
             c.center(locale::DOCUMENT_ACCESS, 105, 26, PAPER)?;
             c.center(Caption::<80>::new().digits(code, 6).text(), 166, 32, LIME)?;

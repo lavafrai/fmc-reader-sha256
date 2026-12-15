@@ -160,7 +160,26 @@ impl<'a> Server<'a> {
             return;
         }
         if request.op == op::HELLO && request.seq == 0 && fragment.is_empty() {
-            self.hello(request, now_ms);
+            if store.try_len().is_err() {
+                self.reply_status(request, status::IO);
+            } else {
+                self.hello(request, now_ms);
+            }
+            return;
+        }
+        if request.op == op::CLOSE
+            && request.session == self.session
+            && request.seq > self.last
+            && fragment.is_empty()
+            && matches!(self.access, Access::Waiting | Access::Active)
+        {
+            if self.active() {
+                self.close();
+            } else {
+                // Ignore delayed HELLO retries for the cancelled prompt.
+                self.approve(false);
+            }
+            self.reply_status(request, status::OK);
             return;
         }
         if !self.active() || self.session != request.session {
@@ -168,12 +187,6 @@ impl<'a> Server<'a> {
             return;
         }
         self.last_ms = now_ms;
-
-        if request.op == op::CLOSE && request.seq > self.last && fragment.is_empty() {
-            self.close();
-            self.reply_status(request, status::OK);
-            return;
-        }
 
         if request.seq == self.last {
             // A retry can contain all parts. Replay exactly once per part zero.

@@ -605,6 +605,7 @@ fn repeated_taps_cannot_remove_a_bookmark_and_back_keeps_the_scrolled_selection(
 pub(super) struct FailingStorage {
     storage: Ram,
     reads: usize,
+    loads_left: usize,
     fail_after_save: bool,
 }
 
@@ -613,6 +614,7 @@ impl FailingStorage {
         Self {
             storage,
             reads: 0,
+            loads_left: usize::MAX,
             fail_after_save: false,
         }
     }
@@ -627,6 +629,10 @@ impl FailingStorage {
 
 impl document_store::Backend for FailingStorage {
     fn load(&mut self, data: &mut [u8]) -> document_store::Result<usize> {
+        if self.loads_left == 0 {
+            return Err(document_store::Error::Io);
+        }
+        self.loads_left -= 1;
         self.storage.load(data)
     }
     fn save(&mut self, bytes: &[u8]) -> document_store::Result<()> {
@@ -649,6 +655,69 @@ impl document_store::Backend for FailingStorage {
     fn delete(&mut self, name: &str) -> document_store::Result<()> {
         self.storage.delete(name)
     }
+}
+
+fn unavailable_catalogue(data: &mut [u8]) -> Store<'_, FailingStorage> {
+    let mut store = Store::open(Ram::default(), data).unwrap();
+    let id = put(&mut store, "Tasks", "Read a book");
+    let mut backend = FailingStorage::full(store.into_backend());
+    backend.loads_left = 1; // Start normally, then fail both save and reload.
+    let mut store = Store::open(backend, data).unwrap();
+    assert_eq!(store.set_markdown(id, true), Err(document_store::Error::Io));
+    assert_eq!(store.try_len(), Err(document_store::Error::Io));
+    store
+}
+
+#[test]
+fn failed_catalogue_reload_never_reports_an_empty_library_to_the_client() {
+    use document_sync::status;
+
+    let mut data = [0; 10240];
+    let mut work = [0; document_sync::WORK_BYTES];
+    let mut server = Server::new(&mut work).unwrap();
+    let mut packet = [0; 128];
+    let hello = Header::request(op::HELLO, 17, 0)
+        .packet(&[], 0, &mut packet)
+        .unwrap();
+    let mut empty = Store::open(Ram::default(), &mut data).unwrap();
+    assert_eq!(empty.try_len(), Ok(0));
+    server.receive(&mut empty, hello, 0);
+    server.sent();
+    server.approve(true);
+
+    let mut store = unavailable_catalogue(&mut data);
+    let mut info = [0; 128];
+    let request = Header::request(op::INFO, 17, 1)
+        .packet(&[], 0, &mut info)
+        .unwrap();
+    server.receive(&mut store, request, 1);
+    assert_eq!(server.outgoing().unwrap()[3], status::IO);
+    server.sent();
+    server.close();
+    server.receive(&mut store, hello, 2);
+    assert_eq!(server.outgoing().unwrap()[3], status::IO);
+    assert_eq!(server.pending(), None);
+
+    let reopened = Store::open(store.into_backend().storage, &mut data).unwrap();
+    assert_eq!(reopened.try_len(), Ok(1));
+}
+
+#[test]
+#[ignore = "requires SANS32_FONT"]
+fn unavailable_catalogue_shows_reopen_notice_and_back_exits() {
+    run_reader(|engine, mut reader, mut server| {
+        let mut data = [0; 10240];
+        let mut store = Store::open(Ram::default(), &mut data).unwrap();
+        let empty = frame(&mut reader, &mut store, &server, engine, "empty-library");
+        let mut store = unavailable_catalogue(&mut data);
+        let notice = frame(&mut reader, &mut store, &server, engine, "unavailable-library");
+        assert!(notice != empty);
+        assert!(
+            reader
+                .input(Input::Back, 0, &mut store, &mut server)
+                .unwrap()
+        );
+    });
 }
 
 #[test]

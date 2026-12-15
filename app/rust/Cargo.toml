@@ -1,0 +1,30 @@
+[package]
+name = "fmc_reader_bridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+document-store = { path = "../../crates/document-store" }
+document-sync = { path = "../../crates/document-sync" }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+crc32fast = "1"
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
+jni = "0.19"
+
+[dev-dependencies]
+document-store = { path = "../../crates/document-store", features = ["std"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

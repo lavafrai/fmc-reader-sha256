@@ -1,0 +1,3 @@
+headers = fmc_reader_bridge.h
+package = ru.lavafrai.reader.bridge
+staticLibraries = libfmc_reader_bridge.a

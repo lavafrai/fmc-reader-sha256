@@ -198,6 +198,7 @@ fn render_notice(display: &mut Display, label: &CachedLine) -> Result<(), Displa
 
 type Library<'a> = Store<'a, Storage>;
 
+#[inline(never)]
 fn messages(api: &Api, server: &mut Server, store: &mut Library, reader: &mut Reader) {
     let mut message = [0; 128];
     let old = (server.pending(), server.active());
@@ -216,7 +217,7 @@ fn messages(api: &Api, server: &mut Server, store: &mut Library, reader: &mut Re
             if reader.screen() == Screen::Library {
                 server.receive_with_history(store, bytes, api.now(), reader.history());
                 server.handled(api.now());
-                if server.progress().is_some_and(|p| p.committed) {
+                if server.outgoing().is_some() {
                     reader.sync_progress(server, api.now());
                 }
             }
@@ -247,6 +248,7 @@ fn events(
     let mut release = None;
     let mut timing = Timing::default();
     let mut boost = dvfs::scroll_boost(api);
+    let mut catalogue_available = true;
     loop {
         if let Some(t) = pulse {
             timeout = timeout.min(20u32.saturating_sub(api.now().wrapping_sub(t)));
@@ -448,6 +450,12 @@ fn events(
             && server.pending().is_none()
             && !reader.needs_frame()
             && matches!(store.gc_step(), Ok(false));
+        // A failed catalogue reload can occur during idle cleanup or sync,
+        // when no other event would schedule a frame.
+        if catalogue_available && store.try_len().is_err() {
+            catalogue_available = false;
+            reader.invalidate();
+        }
         let warming = !server.active()
             && server.pending().is_none()
             && server.outgoing().is_none()

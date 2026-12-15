@@ -241,6 +241,11 @@ impl<'a> Reader<'a> {
 
     /// Sample after dispatch, before the next request can close the session.
     pub fn sync_progress(&mut self, server: &Server, now: u32) {
+        // Keep the receipt on a direct CLOSE only. An idle live session
+        // indicates a subsequent action, e.g. deletion of the saved file.
+        if server.active() && server.progress().is_none() {
+            self.transfer.saved_at = None;
+        }
         let changed = self.transfer.update(server.progress(), now);
         self.redraw |= changed;
         if !server.active() || (changed && server.progress().is_some_and(|p| p.committed)) {
@@ -553,6 +558,9 @@ impl<'a> Reader<'a> {
             _ if self.paused => return Ok(false),
             Input::Tap(x, y) if !self.accepts_touch(x, y, now) => return Ok(false),
             _ => {}
+        }
+        if store.try_len().is_err() {
+            return Ok(matches!(event, Input::Back));
         }
         let before = (self.screen, self.disconnecting, server.active(), server.pending());
         if server.active() || server.pending().is_some() {

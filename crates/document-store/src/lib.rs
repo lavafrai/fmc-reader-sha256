@@ -276,12 +276,16 @@ impl<'a, B: Backend> Store<'a, B> {
         }
     }
 
+    /// A failed save followed by a failed reload leaves the catalogue
+    /// unavailable until reopen. Never publish that state as an empty list.
+    pub fn try_len(&self) -> Result<usize> {
+        self.ensure_valid()?;
+        Ok(word(self.root, COUNT) as usize)
+    }
+
+    /// Number of accessible rows for iteration. Use try_len for user-visible counts.
     pub fn len(&self) -> usize {
-        if self.catalogue != Catalogue::Invalid {
-            word(self.root, COUNT) as usize
-        } else {
-            0
-        }
+        self.try_len().unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -289,16 +293,14 @@ impl<'a, B: Backend> Store<'a, B> {
     }
 
     pub fn at(&self, index: usize) -> Result<Meta> {
-        self.ensure_valid()?;
-        if index >= self.len() {
+        if index >= self.try_len()? {
             return Err(Error::Missing);
         }
         Ok(Header::read(self.root, slot(index)).meta)
     }
 
     fn locate(&self, id: u32) -> Result<usize> {
-        self.ensure_valid()?;
-        (0..self.len())
+        (0..self.try_len()?)
             .map(slot)
             .find(|&at| word(self.root, at) == id)
             .ok_or(Error::Missing)

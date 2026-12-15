@@ -56,6 +56,34 @@ fn access_control_version_replay_and_wraparound() {
 }
 
 #[test]
+fn owner_can_cancel_a_prompt_and_close_an_abandoned_session() {
+    let mut arena = [0; STORE_BYTES];
+    let mut work = [0; WORK_BYTES];
+    let mut store = Store::open(Ram::default(), &mut arena).unwrap();
+    let mut server = Server::new(&mut work).unwrap();
+    let hello = Header::request(op::HELLO, 123, 0);
+    // Sharing the six digits visible on screen is not proof of ownership.
+    let other = Header::request(op::HELLO, 1_000_123, 0);
+    let cancel = Header::request(op::CLOSE, hello.session, 1);
+    let stale = Header::request(op::CLOSE, other.session, i32::MAX as u32);
+    assert_eq!(request(&mut server, &mut store, hello, 0), status::PENDING);
+    assert_eq!(request(&mut server, &mut store, stale, 1), status::DENIED);
+    assert_eq!(request(&mut server, &mut store, other, 2), status::BUSY);
+    assert_eq!(request(&mut server, &mut store, cancel, 3), status::OK);
+    assert_eq!(server.pending(), None);
+    assert_eq!(request(&mut server, &mut store, hello, 4), status::DENIED);
+    assert_eq!(request(&mut server, &mut store, other, 5), status::PENDING);
+    server.approve(true);
+    let info = Header::request(op::INFO, other.session, 1);
+    assert_eq!(request(&mut server, &mut store, info, 6), status::OK);
+    assert_eq!(request(&mut server, &mut store, cancel, 7), status::DENIED);
+    assert_eq!(request(&mut server, &mut store, hello, 8), status::BUSY);
+    assert_eq!(request(&mut server, &mut store, stale, 9), status::OK);
+    assert!(!server.active());
+    assert_eq!(request(&mut server, &mut store, hello, 10), status::PENDING);
+}
+
+#[test]
 fn pending_approval_expires_even_if_the_client_keeps_polling() {
     let mut arena = [0; STORE_BYTES];
     let mut work = [0; WORK_BYTES];

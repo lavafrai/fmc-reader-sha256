@@ -249,6 +249,26 @@ fn downloads_report_the_actual_end_of_each_successful_range() {
 }
 
 #[test]
+fn idle_info_clears_the_download_meter_without_ending_the_session() {
+    with_watch(|watch| {
+        let text = b"abcdef";
+        watch.begin(1, text);
+        watch.offer(2, 0, text);
+        watch.send(3, op::WRITE, text);
+        watch.send(4, op::COMMIT, &[]);
+        let info = watch.send(5, op::INFO, &[]);
+        watch.check(Direction::Upload, 6, 6, 6, true);
+
+        assert_eq!(watch.send(6, op::READ, &read(1, text, &[0, 2])), b"ab");
+        watch.check(Direction::Download, 2, 6, 2, false);
+        assert_eq!(watch.send(7, op::INFO, &[]), info);
+        assert_eq!(watch.server.progress(), None);
+        assert_eq!(watch.send(8, op::READ, &read(1, text, &[0, 3])), b"abc");
+        watch.check(Direction::Download, 3, 6, 3, false);
+    });
+}
+
+#[test]
 fn raw_prefix_overlapping_lz4_matches_and_retries_count_decoded_bytes_once() {
     with_watch(|watch| {
         let text = b"abcdabcdabcdabcdabcdabcde";

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>Reader · CMF Watch Pro 2</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="icons.js"></script>
+  <script defer src="art.js"></script>
+  <script defer src="markdown.js"></script>
+  <script defer src="source.js"></script>
+  <script defer src="ui.js"></script>
+  <script defer src="reader.js"></script>
+</head>
+<body>
+  <header id="bar"></header>
+  <main id="main"><p role="status">Загружаем Reader…</p></main>
+  <input hidden id="file" type="file" accept=".txt,.md,.markdown,text/plain,text/markdown">
+  <dialog id="dialog" aria-labelledby="heading"></dialog>
+  <dialog id="busy" aria-labelledby="operation" aria-describedby="pair">
+    <h2 id="operation"></h2>
+    <div id="pair" aria-live="polite"></div>
+    <progress max="100" aria-label="Прогресс"></progress>
+    <p id="percent" role="status"></p>
+    <footer><button type="button" data-do="cancel">Отменить</button></footer>
+  </dialog>
+  <noscript>Для работы Reader включите JavaScript.</noscript>
+</body>
+</html>
