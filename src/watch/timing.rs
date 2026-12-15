@@ -1,8 +1,8 @@
 use cmf_wp2_app::Api;
-use fmc_reader::reader::Reader;
 use reader_text::{Error, ReadAt};
 
 use crate::nand::NandFont;
+use crate::reader::Reader;
 
 pub(super) struct Timed<T>(pub T, pub &'static Api);
 
@@ -86,7 +86,7 @@ impl Timing {
             self.presented_at = _api.now();
         }
         #[cfg(feature = "diagnostics")]
-        if _reader.screen() == fmc_reader::reader::Screen::Reading
+        if _reader.screen() == crate::reader::Screen::Reading
             && _reader.ready()
             && let Some(start) = self.opening.take()
         {

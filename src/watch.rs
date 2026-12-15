@@ -12,12 +12,12 @@ use cmf_wp2_app::{
 use core::mem::MaybeUninit;
 use document_store::Store;
 use document_sync::Server;
-use fmc_reader::locale;
-use fmc_reader::reader::{Failure, Input, LINE_SLOTS, Reader, Screen, WORK_BYTES, surface};
 use reader_core::{Slot, Step};
 use reader_text::{CachedLine, Engine, GlyphCache, Paged, Q16, ReadAt};
 
+use crate::locale;
 use crate::nand::NandFont;
+use crate::reader::{Failure, Input, LINE_SLOTS, Reader, Screen, WORK_BYTES, surface};
 use storage::Storage;
 use timing::{Timed, Timing};
 

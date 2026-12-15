@@ -107,6 +107,11 @@ _app $action $language $haptic:
             sys.exit("Run 'just select' first.")
 
     app = "fmc-reader"
+    source_version = next(p["version"] for p in meta["packages"] if p["name"] == app)
+    major, minor, patch = map(int, os.environ.get("READER_BUILD_VERSION", source_version).split("."))
+    if not (0 <= major <= 999 and 0 <= minor <= 99 and 0 <= patch <= 99):
+        sys.exit("Reader package versions must fit M[0..999].m[0..99].p[0..99]")
+    package_version = major * 10000 + minor * 100 + patch
     elf = target / "thumbv7em-none-eabi" / "release" / app
     lib = Path(command("rustc", "--print", "target-libdir", capture=True).decode().strip())
     objcopy = lib.parent / "bin/llvm-objcopy"
@@ -145,7 +150,7 @@ _app $action $language $haptic:
         image.write_bytes(raw)
         command(
             *wp2, "pack", image,
-            "--elf", elf, "--name", "Reader", "--version", "10000", "--output", package,
+            "--elf", elf, "--name", "Reader", "--version", str(package_version), "--output", package,
         )
         info = json.loads(command(*wp2, "info", package, capture=True))
         if info["image_size"] > 128 * 1024:

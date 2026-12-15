@@ -1,0 +1,11 @@
+[package]
+name = "reader"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[features]
+locale-ru = ["fmc-reader/locale-ru"]
+
+[dependencies]
+fmc-reader = { path = "../../.sdk/fmc-reader", features = ["haptic"] }

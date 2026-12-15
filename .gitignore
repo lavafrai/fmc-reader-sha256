@@ -20,6 +20,10 @@ watch.txt
 *.font
 .env
 .env.local
+*.keystore
+*.jks
+*.p12
+*.pfx
 
 # Editor and OS files
 /.claude/

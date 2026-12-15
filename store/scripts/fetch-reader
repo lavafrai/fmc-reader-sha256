@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Run from the store root before Cargo resolves the apps workspace.
+set -euo pipefail
+rev=$(cat apps/reader/reader.rev)
+[[ "$rev" =~ ^[0-9a-f]{64}$ ]]
+dir=.sdk/fmc-reader
+if [[ ! -d "$dir/.git" ]]; then
+    git init --quiet --object-format=sha256 "$dir"
+fi
+if ! git -C "$dir" cat-file -e "$rev^{commit}" 2>/dev/null; then
+    git -C "$dir" fetch --no-tags --depth=1 https://github.com/lavafrai/fmc-reader.git "$rev"
+fi
+git -C "$dir" checkout --quiet --detach "$rev"
+test -z "$(git -C "$dir" status --porcelain)"

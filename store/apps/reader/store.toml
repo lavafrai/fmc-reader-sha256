@@ -1,0 +1,4 @@
+name = "Reader"
+summary = "Read text and Markdown, search documents, save bookmarks and check off tasks offline."
+version = "1.0.0"
+author = "lavafrai"
