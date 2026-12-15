@@ -112,12 +112,15 @@ jobs:
         with:
           distribution: zulu
           java-version: '21'
+          cache: gradle
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Set up Rust and Android targets
         run: |
-          rustup toolchain install --target aarch64-linux-android,x86_64-linux-android,wasm32-unknown-unknown
+          rustup toolchain install
+          rustup target add aarch64-linux-android x86_64-linux-android wasm32-unknown-unknown
+          rustup target list --installed
           if [[ ! -d "$ANDROID_HOME/ndk/30.0.16248370" || ! -d "$ANDROID_HOME/platforms/android-37.0" ]]; then
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.0' 'ndk;30.0.16248370'
           fi
